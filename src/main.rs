@@ -34,9 +34,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     logging::startup();
 
-    // 旧版本把界面地址写在 Data/ui-url.txt；现在改走共享内存，顺手清掉残留。
-    paths::remove_legacy_url_file();
-
     // 单实例：两个进程同时装全局钩子会让按键被处理两遍，映射互相打架。
     // 已有实例在跑时直接退出，并把它的界面地址打开。
     let _instance = match single_instance::acquire() {
@@ -54,9 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 每次启动换一个令牌：页面靠它证明请求来自自己下发的界面。
     let token = server::new_token();
-    // --port=N 只给自动化测试用：正常启动时端口由系统随机分配。
-    let want_port = parse_port_arg();
-    let port = match server::serve(app.clone(), token, want_port) {
+    let port = match server::serve(app.clone(), token) {
         Ok(p) => p,
         Err(e) => {
             logging::warn(&format!("界面服务启动失败：{e}"));
@@ -109,13 +104,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     wait_for_quit();
     running.store(false, Ordering::Relaxed);
     Ok(())
-}
-
-/// 解析 `--port=N`。只给自动化测试用，正常启动不传。
-fn parse_port_arg() -> u16 {
-    std::env::args()
-        .find_map(|a| a.strip_prefix("--port=").and_then(|p| p.parse().ok()))
-        .unwrap_or(0)
 }
 
 fn build_tray(url: String) -> Result<(), Box<dyn std::error::Error>> {

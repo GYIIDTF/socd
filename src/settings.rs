@@ -1,9 +1,8 @@
 //! Settings and mapping data model.
 //!
-//! File format is intentionally compatible with the original Jai implementation's
-//! `settings.socd`, so existing configs keep working.
+//! 配置文件是 `settings.json`（JSON），直接 serde 序列化。v1 起不再兼容
+//! 原版 hitboxer 的 `settings.socd` 文本格式。
 
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,7 +15,7 @@ pub const SETTINGS_VERSION: u32 = 1;
 pub type ScanCode = u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(rename_all = "camelCase")]
 pub enum MappingMode {
     Remap,
     Opposite,
@@ -25,25 +24,6 @@ pub enum MappingMode {
 }
 
 impl MappingMode {
-    pub fn as_settings_str(self) -> &'static str {
-        match self {
-            MappingMode::Remap => "REMAP",
-            MappingMode::Opposite => "OPPOSITE",
-            MappingMode::OppositeNoRepress => "OPPOSITE_NO_REPRESS",
-            MappingMode::Neutral => "NEUTRAL",
-        }
-    }
-
-    pub fn from_settings_str(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "REMAP" => Some(MappingMode::Remap),
-            "OPPOSITE" => Some(MappingMode::Opposite),
-            "OPPOSITE_NO_REPRESS" => Some(MappingMode::OppositeNoRepress),
-            "NEUTRAL" => Some(MappingMode::Neutral),
-            _ => None,
-        }
-    }
-
     /// Human label shown in the UI.
     pub fn label(self) -> &'static str {
         match self {
@@ -74,12 +54,6 @@ impl MappingMode {
     }
 }
 
-impl fmt::Display for MappingMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_settings_str())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mapping {
     pub source: ScanCode,
@@ -89,7 +63,7 @@ pub struct Mapping {
 
 /// 准星样式。形状是固定几种，颜色和尺寸可调。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(rename_all = "camelCase")]
 pub enum CrosshairStyle {
     /// 四段短线，中心留空
     Cross,
@@ -101,50 +75,12 @@ pub enum CrosshairStyle {
     TShape,
 }
 
-impl CrosshairStyle {
-    pub fn as_settings_str(self) -> &'static str {
-        match self {
-            CrosshairStyle::Cross => "CROSS",
-            CrosshairStyle::Dot => "DOT",
-            CrosshairStyle::Ring => "RING",
-            CrosshairStyle::TShape => "T_SHAPE",
-        }
-    }
-
-    pub fn from_settings_str(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "CROSS" => Some(CrosshairStyle::Cross),
-            "DOT" => Some(CrosshairStyle::Dot),
-            "RING" => Some(CrosshairStyle::Ring),
-            // 兼容早期写错的 T 形拼写
-            "TSHAPE" | "T_SHAPE" => Some(CrosshairStyle::TShape),
-            _ => None,
-        }
-    }
-}
-
 /// 快捷键来源：键盘还是鼠标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(rename_all = "camelCase")]
 pub enum HotkeyKind {
     Keyboard,
     Mouse,
-}
-
-impl HotkeyKind {
-    pub fn as_settings_str(self) -> &'static str {
-        match self {
-            HotkeyKind::Keyboard => "KEYBOARD",
-            HotkeyKind::Mouse => "MOUSE",
-        }
-    }
-    pub fn from_settings_str(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "KEYBOARD" => Some(HotkeyKind::Keyboard),
-            "MOUSE" => Some(HotkeyKind::Mouse),
-            _ => None,
-        }
-    }
 }
 
 /// 一个快捷键。键盘存扫描码，鼠标存按键位（0=左 1=右 2=中 3/4=侧键）。
@@ -156,7 +92,7 @@ pub struct Hotkey {
 
 /// 快捷键的触发方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(rename_all = "camelCase")]
 pub enum HotkeyMode {
     /// 按一下切换显示/隐藏
     Toggle,
@@ -166,26 +102,6 @@ pub enum HotkeyMode {
     HoldToShow,
 }
 
-impl HotkeyMode {
-    pub fn as_settings_str(self) -> &'static str {
-        match self {
-            HotkeyMode::Toggle => "TOGGLE",
-            HotkeyMode::HoldToHide => "HOLD_TO_HIDE",
-            HotkeyMode::HoldToShow => "HOLD_TO_SHOW",
-        }
-    }
-    pub fn from_settings_str(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "TOGGLE" => Some(HotkeyMode::Toggle),
-            "HOLD_TO_HIDE" => Some(HotkeyMode::HoldToHide),
-            "HOLD_TO_SHOW" => Some(HotkeyMode::HoldToShow),
-            // 旧配置里可能还有 ALWAYS（已合并到 Toggle），读成 Toggle
-            "ALWAYS" => Some(HotkeyMode::Toggle),
-            _ => None,
-        }
-    }
-}
-
 /// 准星设置。挂在 profile 上，跟着前台程序自动切换。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Crosshair {
@@ -193,15 +109,15 @@ pub struct Crosshair {
     pub style: CrosshairStyle,
     /// RGB，各 0-255
     pub color: [u8; 3],
-    /// 线宽，像素
+    /// 粗细（线宽），像素。圆点样式下是圆点直径。
     pub thickness: u32,
-    /// 中心到第一段的距离，像素
+    /// 间距：中心留空的宽度，像素（十字/T 形两侧线段内端之间的距离）。
     pub gap: u32,
-    /// 每段长度，像素（圆环模式下是半径）
+    /// 长度：十字/T 形每条臂的长度；圆环：圆环直径；圆点样式不使用。像素。
     pub size: u32,
     /// 不透明度 0-100
     pub opacity: u8,
-    /// 描边宽度，0 表示不加描边。深色背景上纯色准星容易看不见。
+    /// 描边宽度，像素，0 表示不加描边。深色背景上纯色准星容易看不见。
     pub outline: u32,
     /// 描边不透明度 0-100。独立于主体，方便在亮背景上把描边压淡。
     pub outline_opacity: u8,
@@ -209,7 +125,7 @@ pub struct Crosshair {
     pub center_dot_size: u32,
     /// 中心点。和主体分开控制——FPS 里常关掉主体只留一个点。
     pub center_dot: bool,
-    /// 相对显示器中心的偏移，物理像素。正 X 向右，正 Y 向下。
+    /// 相对前台窗口中心的偏移，物理像素。正 X 向右，正 Y 向下。
     pub offset_x: i32,
     pub offset_y: i32,
 }
@@ -218,17 +134,17 @@ impl Default for Crosshair {
     fn default() -> Self {
         Crosshair {
             enabled: false,
-            style: CrosshairStyle::Cross,
-            // 默认白色。预设色板里的第一种，和界面一致。
-            // 觉得白在亮背景糊的话，可以在界面上换成绿/黄/橙。
-            color: [255, 255, 255],
-            thickness: 2,
-            gap: 4,
-            size: 10,
+            style: CrosshairStyle::TShape,
+            // 默认绿色（预设色板第二项）。白色在雪地、亮天空这类
+            // 浅色背景上会糊掉，绿色对比度更稳。
+            color: [0, 255, 120],
+            thickness: 1,
+            gap: 50,
+            size: 25,
             opacity: 100,
-            outline: 1,
-            outline_opacity: 70,
-            center_dot_size: 4,
+            outline: 0,
+            outline_opacity: 0,
+            center_dot_size: 1,
             center_dot: false,
             offset_x: 0,
             offset_y: 0,
@@ -243,10 +159,20 @@ impl Crosshair {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Profile {
+    /// 绑定的前台程序名；空串表示全局兜底配置。
     pub program: String,
     pub mappings: Vec<Mapping>,
     pub crosshair: Crosshair,
+    /// 准星显示快捷键。跟配置走：不同应用可以用不同的键。
+    #[serde(default)]
+    pub hotkey: Option<Hotkey>,
+    /// 准星启用（总闸）快捷键。
+    #[serde(default)]
+    pub enable_hotkey: Option<Hotkey>,
+    #[serde(default)]
+    pub hotkey_mode: HotkeyMode,
 }
 
 impl Profile {
@@ -255,28 +181,6 @@ impl Profile {
             program: program.into(),
             mappings: Vec::new(),
             crosshair: Crosshair::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Settings {
-    pub profiles: Vec<Profile>,
-    /// Index into `profiles` of the profile selected in the UI.
-    pub active_profile_index: usize,
-    /// 准星快捷键。全局设置——它控制的是"怎么开关"，不是"显示什么"，
-    /// 所以不跟 profile 走。
-    pub hotkey: Option<Hotkey>,
-    /// 切换"启用"的快捷键。和 hotkey（显示开关）是两个独立的键。
-    pub enable_hotkey: Option<Hotkey>,
-    pub hotkey_mode: HotkeyMode,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings {
-            profiles: Vec::new(),
-            active_profile_index: 0,
             hotkey: None,
             enable_hotkey: None,
             hotkey_mode: HotkeyMode::Toggle,
@@ -284,308 +188,92 @@ impl Default for Settings {
     }
 }
 
+impl Default for HotkeyMode {
+    fn default() -> Self {
+        HotkeyMode::Toggle
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    /// 格式版本。与 `SETTINGS_VERSION` 不符时拒绝加载，而不是猜着读。
+    pub version: u32,
+    pub profiles: Vec<Profile>,
+    /// 界面上当前选中的配置下标（只是编辑目标，不影响哪份配置生效）。
+    #[serde(default)]
+    pub active_profile_index: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            version: SETTINGS_VERSION,
+            profiles: Vec::new(),
+            active_profile_index: 0,
+        }
+    }
+}
+
 impl Settings {
-    /// Parses the original `settings.socd` text format.
     pub fn parse(text: &str) -> Result<Settings, String> {
-        let mut settings = Settings::default();
-        let mut hotkey: Option<Hotkey> = None;
-        let mut enable_hotkey: Option<Hotkey> = None;
-        let mut hotkey_mode = HotkeyMode::Toggle;
-
-        let mut version_ok = false;
-        for line in text.lines() {
-            if line.trim_start().starts_with('[') {
-                let inner = line
-                    .trim()
-                    .trim_start_matches('[')
-                    .split(']')
-                    .next()
-                    .unwrap_or("");
-                match inner.trim().parse::<u32>() {
-                    Ok(v) if v == SETTINGS_VERSION => version_ok = true,
-                    Ok(v) => return Err(format!("unexpected settings version {v}")),
-                    Err(_) => {}
-                }
-                break;
-            }
+        let mut s: Settings =
+            serde_json::from_str(text).map_err(|e| format!("配置 JSON 解析失败：{e}"))?;
+        if s.version != SETTINGS_VERSION {
+            return Err(format!(
+                "配置版本不支持：{}（当前为 {SETTINGS_VERSION}）",
+                s.version
+            ));
         }
-        if !version_ok {
-            return Err("missing settings version header".into());
+        s.normalize();
+        Ok(s)
+    }
+
+    /// 读盘后的形态修正：至少一个配置、选中下标不越界，
+    /// 各项准星参数夹到界面滑杆范围内（手改配置写超了也不会显示错位）。
+    fn normalize(&mut self) {
+        if self.profiles.is_empty() {
+            self.profiles.push(Profile::new(""));
         }
-
-        let mut lines = text.lines().peekable();
-        while let Some(line) = lines.next() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('[') {
-                continue;
-            }
-
-            // 顶层 `key: value` 行。准星快捷键在这里解析，
-            // 其余（含旧版本遗留的 close_to_tray / runtime_debug）跳过。
-            if let Some((k, v)) = line.split_once(':') {
-                let v = v.trim();
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "hotkey" => {
-                        let parts: Vec<&str> = v.split_whitespace().collect();
-                        if parts.len() == 2 {
-                            if let (Some(kind), Ok(code)) = (
-                                HotkeyKind::from_settings_str(parts[0]),
-                                parts[1].parse::<u16>(),
-                            ) {
-                                hotkey = Some(Hotkey { kind, code });
-                            }
-                        }
-                    }
-                    "enable_hotkey" => {
-                        let parts: Vec<&str> = v.split_whitespace().collect();
-                        if parts.len() == 2 {
-                            if let (Some(kind), Ok(code)) = (
-                                HotkeyKind::from_settings_str(parts[0]),
-                                parts[1].parse::<u16>(),
-                            ) {
-                                enable_hotkey = Some(Hotkey { kind, code });
-                            }
-                        }
-                    }
-                    "hotkey_mode" => {
-                        if let Some(m) = HotkeyMode::from_settings_str(v) {
-                            hotkey_mode = m;
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-
-            if line != "PROFILE_START" {
-                continue;
-            }
-
-            let mut profile = Profile::new("");
-            let mut is_active = false;
-            for line in lines.by_ref() {
-                let line = line.trim();
-                if line == "PROFILE_END" {
-                    break;
-                }
-                let Some((key, value)) = line.split_once(':') else {
-                    continue;
-                };
-                let value = value.trim();
-                match key.trim().to_ascii_lowercase().as_str() {
-                    "active" => is_active = value == "true",
-                    "program" => profile.program = value.to_string(),
-                    // 旧版本遗留字段：Windows 专用程序，忽略
-                    "platform" => {}
-                    // 准星：一个字段一行，逐项覆盖默认值。
-                    // 旧配置没有这些行，保留默认值即可。
-                    "crosshair" => {
-                        profile.crosshair.enabled = value == "true";
-                    }
-                    "crosshair_style" => {
-                        if let Some(v) = CrosshairStyle::from_settings_str(value) {
-                            profile.crosshair.style = v;
-                        }
-                    }
-                    "crosshair_color" => {
-                        let parts: Vec<u8> = value
-                            .split_whitespace()
-                            .filter_map(|x| x.parse().ok())
-                            .collect();
-                        if parts.len() == 3 {
-                            profile.crosshair.color = [parts[0], parts[1], parts[2]];
-                        }
-                    }
-                    "crosshair_thickness" => {
-                        if let Ok(v) = value.parse::<u32>() {
-                            profile.crosshair.thickness = v.clamp(1, 20);
-                        }
-                    }
-                    "crosshair_gap" => {
-                        if let Ok(v) = value.parse::<u32>() {
-                            profile.crosshair.gap = v.clamp(0, 100);
-                        }
-                    }
-                    "crosshair_size" => {
-                        if let Ok(v) = value.parse::<u32>() {
-                            profile.crosshair.size = v.clamp(1, 100);
-                        }
-                    }
-                    "crosshair_opacity" => {
-                        if let Ok(v) = value.parse::<u8>() {
-                            profile.crosshair.opacity = v.min(100);
-                        }
-                    }
-                    "crosshair_outline" => {
-                        if let Ok(v) = value.parse::<u32>() {
-                            profile.crosshair.outline = v.min(10);
-                        }
-                    }
-                    "crosshair_outline_opacity" => {
-                        if let Ok(v) = value.parse::<u8>() {
-                            profile.crosshair.outline_opacity = v.min(100);
-                        }
-                    }
-                    "crosshair_center_dot_size" => {
-                        if let Ok(v) = value.parse::<u32>() {
-                            profile.crosshair.center_dot_size = v.clamp(1, 40);
-                        }
-                    }
-                    "crosshair_center_dot" => {
-                        profile.crosshair.center_dot = value == "true";
-                    }
-                    "crosshair_offset_x" => {
-                        if let Ok(v) = value.parse::<i32>() {
-                            profile.crosshair.offset_x = v.clamp(-4000, 4000);
-                        }
-                    }
-                    "crosshair_offset_y" => {
-                        if let Ok(v) = value.parse::<i32>() {
-                            profile.crosshair.offset_y = v.clamp(-4000, 4000);
-                        }
-                    }
-                    "mapping" => {
-                        // `MODE source_code destination_code`
-                        let parts: Vec<&str> = value.split_whitespace().collect();
-                        if parts.len() == 3 {
-                            if let (Some(mode), Ok(source), Ok(destination)) = (
-                                MappingMode::from_settings_str(parts[0]),
-                                parts[1].parse::<ScanCode>(),
-                                parts[2].parse::<ScanCode>(),
-                            ) {
-                                profile.mappings.push(Mapping {
-                                    source,
-                                    destination,
-                                    mode,
-                                });
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if is_active {
-                settings.active_profile_index = settings.profiles.len();
-            }
-            settings.profiles.push(profile);
+        if self.active_profile_index >= self.profiles.len() {
+            self.active_profile_index = 0;
         }
-
-        settings.hotkey = hotkey;
-        settings.enable_hotkey = enable_hotkey;
-        settings.hotkey_mode = hotkey_mode;
-
-        if settings.profiles.is_empty() {
-            settings.profiles.push(Profile::new(""));
+        for p in &mut self.profiles {
+            let c = &mut p.crosshair;
+            c.thickness = c.thickness.clamp(1, 20);
+            c.gap = c.gap.min(100);
+            c.size = c.size.clamp(1, 100);
+            c.opacity = c.opacity.min(100);
+            c.outline = c.outline.min(10);
+            c.outline_opacity = c.outline_opacity.min(100);
+            c.center_dot_size = c.center_dot_size.clamp(1, 20);
+            c.offset_x = c.offset_x.clamp(-4000, 4000);
+            c.offset_y = c.offset_y.clamp(-4000, 4000);
         }
-        if settings.active_profile_index >= settings.profiles.len() {
-            settings.active_profile_index = 0;
-        }
-
-        Ok(settings)
     }
 
     pub fn serialize(&self) -> String {
-        let mut out = String::new();
-        out.push_str(&format!(
-            "[{}] # Config version, do not delete this!!! Actually, you're not supposed to modify this by hand at all! You will regret manually editing this file!\n\n",
-            SETTINGS_VERSION
-        ));
-
-        // 全局准星快捷键。放在所有 profile 之前——它不属于任何配置，
-        // 控制的是"怎么开关"而不是"显示什么"。
-        if let Some(hk) = self.hotkey {
-            out.push_str(&format!(
-                "hotkey: {} {}\n",
-                hk.kind.as_settings_str(),
-                hk.code
-            ));
-        }
-        if let Some(hk) = self.enable_hotkey {
-            out.push_str(&format!(
-                "enable_hotkey: {} {}\n",
-                hk.kind.as_settings_str(),
-                hk.code
-            ));
-        }
-        if self.hotkey_mode != HotkeyMode::Toggle {
-            out.push_str(&format!(
-                "hotkey_mode: {}\n",
-                self.hotkey_mode.as_settings_str()
-            ));
-        }
-
-        for (i, profile) in self.profiles.iter().enumerate() {
-            out.push_str("PROFILE_START\n");
-            if i == self.active_profile_index {
-                out.push_str("active: true\n");
-            }
-            out.push_str(&format!("program: {}\n", profile.program));
-            for m in &profile.mappings {
-                // 草稿只存在于编辑中的界面，不该落盘：它没有真实按键，
-                // 写进文件只会留下 `mapping: OPPOSITE 0 0` 这种脏行。
-                if m.source == 0 || m.destination == 0 {
-                    continue;
-                }
-                out.push_str(&format!(
-                    "mapping: {} {} {}\n",
-                    m.mode.as_settings_str(),
-                    m.source,
-                    m.destination
-                ));
-            }
-            {
-                let c = &profile.crosshair;
-                let d = Crosshair::default();
-                // 只写和默认值不同的项。准星是后加的功能，旧配置里没有
-                // 这些行，解析时保留默认值即可。
-                if c.enabled != d.enabled {
-                    out.push_str(&format!("crosshair: {}\n", c.enabled));
-                }
-                if c.style != d.style {
-                    out.push_str(&format!("crosshair_style: {}\n", c.style.as_settings_str()));
-                }
-                if c.color != d.color {
-                    out.push_str(&format!(
-                        "crosshair_color: {} {} {}\n",
-                        c.color[0], c.color[1], c.color[2]
-                    ));
-                }
-                if c.thickness != d.thickness {
-                    out.push_str(&format!("crosshair_thickness: {}\n", c.thickness));
-                }
-                if c.gap != d.gap {
-                    out.push_str(&format!("crosshair_gap: {}\n", c.gap));
-                }
-                if c.size != d.size {
-                    out.push_str(&format!("crosshair_size: {}\n", c.size));
-                }
-                if c.opacity != d.opacity {
-                    out.push_str(&format!("crosshair_opacity: {}\n", c.opacity));
-                }
-                if c.outline != d.outline {
-                    out.push_str(&format!("crosshair_outline: {}\n", c.outline));
-                }
-                if c.outline_opacity != d.outline_opacity {
-                    out.push_str(&format!(
-                        "crosshair_outline_opacity: {}\n",
-                        c.outline_opacity
-                    ));
-                }
-                if c.center_dot != d.center_dot {
-                    out.push_str(&format!("crosshair_center_dot: {}\n", c.center_dot));
-                }
-                if c.offset_x != d.offset_x {
-                    out.push_str(&format!("crosshair_offset_x: {}\n", c.offset_x));
-                }
-                if c.offset_y != d.offset_y {
-                    out.push_str(&format!("crosshair_offset_y: {}\n", c.offset_y));
-                }
-            }
-            out.push_str("PROFILE_END\n");
-        }
-
-        out
+        // 草稿映射只存在于编辑中的界面，不落盘：没有真实按键的映射写进
+        // 文件只会留下脏数据，重启后还会以「半截映射」的样子出现。
+        let clean = Settings {
+            version: self.version,
+            profiles: self
+                .profiles
+                .iter()
+                .map(|p| Profile {
+                    mappings: p
+                        .mappings
+                        .iter()
+                        .filter(|m| m.source != 0 && m.destination != 0)
+                        .copied()
+                        .collect(),
+                    ..p.clone()
+                })
+                .collect(),
+            active_profile_index: self.active_profile_index,
+        };
+        // 人读的缩进格式；保存和手工查看都方便
+        serde_json::to_string_pretty(&clean).unwrap_or_else(|_| "{}".into())
     }
 
     pub fn load(path: &Path) -> Result<Settings, String> {
@@ -600,7 +288,7 @@ impl Settings {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let text = self.serialize();
 
-        let tmp = path.with_extension("socd.tmp");
+        let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, &text).map_err(|e| format!("写入 {tmp:?} 失败：{e}"))?;
 
         replace_file(&tmp, path).map_err(|e| format!("替换 {path:?} 失败：{e}"))
@@ -638,19 +326,17 @@ fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
 }
 
-/// 配置文件位置：数据目录下的 `settings.socd`。
+/// 配置文件位置：数据目录下的 `settings.json`。
 ///
 /// 数据目录默认在 exe 旁边的 `Data` 文件夹（见 `paths` 模块），不可写时
-/// 退回用户目录。首次调用会把旧版本的配置搬过来。
+/// 退回用户目录。
 pub fn settings_path() -> PathBuf {
     if let Some(dir) = crate::paths::data_dir() {
-        let path = dir.join("settings.socd");
-        crate::paths::migrate_legacy(&path);
-        return path;
+        return dir.join("settings.json");
     }
 
     // 连用户目录都拿不到时退到当前工作目录，至少让程序能跑
-    PathBuf::from("settings.socd")
+    PathBuf::from("settings.json")
 }
 
 #[cfg(test)]
@@ -687,22 +373,92 @@ mod tests {
     }
 
     #[test]
-    fn parses_legacy_header() {
-        let text = "[1] # Config version, do not delete this!!!\n\nclose_to_tray: false\nruntime_debug: false\n";
-        let s = Settings::parse(text).expect("parse");
-        assert_eq!(s.profiles.len(), 1);
-        assert_eq!(s.profiles[0].program, "");
+    fn serialized_format_is_readable_json() {
+        let mut s = Settings::default();
+        let mut p = Profile::new("game.exe");
+        p.hotkey = Some(Hotkey { kind: HotkeyKind::Mouse, code: 3 });
+        p.hotkey_mode = HotkeyMode::HoldToShow;
+        p.crosshair.enabled = true;
+        p.mappings.push(Mapping { source: 0x11, destination: 0x1F, mode: MappingMode::Remap });
+        s.profiles.push(p);
+
+        let text = s.serialize();
+        assert!(text.contains("\"version\": 1"), "缺少版本字段：{text}");
+        assert!(text.contains("\"profiles\""), "缺少 profiles：{text}");
+        assert!(text.contains("\"program\": \"game.exe\""));
+        assert!(text.contains("\"mode\": \"remap\""), "枚举应为 camelCase：{text}");
+        assert!(text.contains("\"kind\": \"mouse\""), "枚举应为 camelCase：{text}");
+        assert!(text.contains("\"hotkeyMode\": \"holdToShow\""), "枚举应为 camelCase：{text}");
+        assert!(text.contains("\"crosshair\""));
     }
 
     #[test]
     fn hotkey_roundtrip() {
         let mut s = Settings::default();
-        s.hotkey = Some(Hotkey { kind: HotkeyKind::Mouse, code: 3 });
-        s.hotkey_mode = HotkeyMode::HoldToHide;
-        let text = s.serialize();
-        let parsed = Settings::parse(&text).expect("parse");
-        assert_eq!(parsed.hotkey, Some(Hotkey { kind: HotkeyKind::Mouse, code: 3 }));
-        assert_eq!(parsed.hotkey_mode, HotkeyMode::HoldToHide);
+        let mut p = Profile::new("game.exe");
+        p.hotkey = Some(Hotkey { kind: HotkeyKind::Mouse, code: 3 });
+        p.enable_hotkey = Some(Hotkey { kind: HotkeyKind::Keyboard, code: 0x3B });
+        p.hotkey_mode = HotkeyMode::HoldToHide;
+        s.profiles.push(p);
+        let parsed = Settings::parse(&s.serialize()).expect("parse");
+        assert_eq!(parsed.profiles[0].hotkey, Some(Hotkey { kind: HotkeyKind::Mouse, code: 3 }));
+        assert_eq!(
+            parsed.profiles[0].enable_hotkey,
+            Some(Hotkey { kind: HotkeyKind::Keyboard, code: 0x3B })
+        );
+        assert_eq!(parsed.profiles[0].hotkey_mode, HotkeyMode::HoldToHide);
+    }
+
+    #[test]
+    fn profiles_have_independent_hotkeys() {
+        let mut s = Settings::default();
+        let mut a = Profile::new("a.exe");
+        a.hotkey = Some(Hotkey { kind: HotkeyKind::Mouse, code: 3 });
+        a.hotkey_mode = HotkeyMode::HoldToShow;
+        let mut b = Profile::new("b.exe");
+        b.hotkey = Some(Hotkey { kind: HotkeyKind::Mouse, code: 4 });
+        s.profiles.push(a);
+        s.profiles.push(b);
+        let parsed = Settings::parse(&s.serialize()).expect("parse");
+        assert_eq!(parsed.profiles[0].hotkey.unwrap().code, 3);
+        assert_eq!(parsed.profiles[0].hotkey_mode, HotkeyMode::HoldToShow);
+        assert_eq!(parsed.profiles[1].hotkey.unwrap().code, 4);
+        assert_eq!(parsed.profiles[1].hotkey_mode, HotkeyMode::Toggle);
+    }
+
+    #[test]
+    fn default_crosshair_is_t_shape_green() {
+        // 新配置的默认准星：T 形绿色细线，间距 50 / 长度 25，无描边。
+        let c = Crosshair::default();
+        assert_eq!(c.style, CrosshairStyle::TShape);
+        assert_eq!(c.color, [0, 255, 120]);
+        assert_eq!(c.thickness, 1);
+        assert_eq!(c.gap, 50);
+        assert_eq!(c.size, 25);
+        assert_eq!(c.outline, 0);
+        assert!(!c.center_dot);
+        assert!(!c.enabled, "开关仍需手动打开");
+        // 默认值必须落在界面滑杆范围内，否则打开面板会显示错位
+        assert!((1..=20).contains(&c.thickness));
+        assert!(c.gap <= 100);
+        assert!((2..=100).contains(&c.size));
+    }
+
+    #[test]
+    fn loaded_crosshair_is_clamped_to_slider_range() {
+        // 手改配置写了超范围的值：加载时夹回界面滑杆范围，
+        // 否则面板滑杆显示会和真实值对不上。
+        let text = r#"{"version":1,"profiles":[{"program":"","mappings":[],"crosshair":{"enabled":false,"style":"cross","color":[255,255,255],"thickness":99,"gap":999,"size":999,"opacity":200,"outline":99,"outline_opacity":200,"center_dot_size":40,"center_dot":false,"offset_x":99999,"offset_y":-99999}}]}"#;
+        let s = Settings::parse(text).expect("parse");
+        let c = s.profiles[0].crosshair;
+        assert_eq!(c.thickness, 20);
+        assert_eq!(c.gap, 100);
+        assert_eq!(c.size, 100);
+        assert_eq!(c.opacity, 100);
+        assert_eq!(c.outline, 10);
+        assert_eq!(c.outline_opacity, 100);
+        assert_eq!(c.center_dot_size, 20);
+        assert_eq!((c.offset_x, c.offset_y), (4000, -4000));
     }
 
     #[test]
@@ -713,30 +469,42 @@ mod tests {
         p.crosshair.offset_x = -120;
         p.crosshair.offset_y = 45;
         s.profiles.push(p);
-        let text = s.serialize();
-        let parsed = Settings::parse(&text).expect("parse");
+        let parsed = Settings::parse(&s.serialize()).expect("parse");
         assert_eq!(parsed.profiles[0].crosshair.offset_x, -120);
         assert_eq!(parsed.profiles[0].crosshair.offset_y, 45);
     }
 
     #[test]
-    fn old_config_without_crosshair_still_loads() {
-        // 准星是后加的功能，旧配置里没有相关行
-        let text = "[1] # header
-
-PROFILE_START
-program: a.exe
-mapping: OPPOSITE 30 32
-PROFILE_END
-";
+    fn missing_optional_fields_fall_back_to_defaults() {
+        // 手写/精简的 JSON：只给必要字段也能读
+        let text = r#"{"version":1,"profiles":[{"program":"a.exe","mappings":[],"crosshair":{"enabled":false,"style":"cross","color":[255,255,255],"thickness":2,"gap":4,"size":10,"opacity":100,"outline":1,"outline_opacity":70,"center_dot_size":4,"center_dot":false,"offset_x":0,"offset_y":0}}]}"#;
         let s = Settings::parse(text).expect("parse");
-        assert_eq!(s.profiles[0].crosshair, Crosshair::default());
-        assert_eq!(s.hotkey, None);
-        assert_eq!(s.hotkey_mode, HotkeyMode::Toggle);
+        assert_eq!(s.profiles.len(), 1);
+        assert_eq!(s.profiles[0].hotkey, None);
+        assert_eq!(s.profiles[0].hotkey_mode, HotkeyMode::Toggle);
+        assert_eq!(s.active_profile_index, 0);
     }
 
     #[test]
     fn rejects_wrong_version() {
-        assert!(Settings::parse("[99] # header\n").is_err());
+        let text = r#"{"version":99,"profiles":[],"activeProfileIndex":0}"#;
+        assert!(Settings::parse(text).is_err());
+    }
+
+    #[test]
+    fn rejects_non_json() {
+        assert!(Settings::parse("not json").is_err());
+        assert!(Settings::parse("[1] # Config version\nPROFILE_START\n").is_err());
+    }
+
+    #[test]
+    fn drafts_are_not_serialized() {
+        let mut s = Settings::default();
+        let mut p = Profile::new("game.exe");
+        p.mappings.push(Mapping { source: 0, destination: 0, mode: MappingMode::Opposite });
+        p.mappings.push(Mapping { source: 0x11, destination: 0x1F, mode: MappingMode::Remap });
+        s.profiles.push(p);
+        let parsed = Settings::parse(&s.serialize()).expect("parse");
+        assert_eq!(parsed.profiles[0].mappings.len(), 1);
     }
 }

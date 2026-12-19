@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::settings::{settings_path, Mapping, MappingMode, Profile, Settings, ScanCode};
+use crate::settings::{settings_path, HotkeyMode, Mapping, MappingMode, Profile, Settings, ScanCode};
 use crate::win::{self, HookState};
 
 /* ---------- wire types shared with the frontend ---------- */
@@ -21,51 +21,39 @@ pub struct MappingView {
     pub source_name: String,
     pub destination_name: String,
     pub mode: String,
-    pub mode_label: String,
-    /// 草稿：还没有指定按键，不参与映射，也不参与查重
-    pub draft: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileView {
-    pub index: usize,
     pub program: String,
     pub mappings: Vec<MappingView>,
     pub crosshair: crate::settings::Crosshair,
+    /// 该配置的准星快捷键与触发方式（每应用独立）
+    pub hotkey: Option<crate::settings::Hotkey>,
+    pub hotkey_name: Option<String>,
+    pub enable_hotkey: Option<crate::settings::Hotkey>,
+    pub enable_hotkey_name: Option<String>,
+    pub hotkey_mode: crate::settings::HotkeyMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateView {
     pub profiles: Vec<ProfileView>,
+    /// 界面当前选中的配置（只是编辑目标，不影响哪份配置生效）
     pub active_index: usize,
-    /// Program name of the profile currently armed against the foreground app.
+    /// 当前前台程序名。没有前台窗口或读不到进程时为 null。
+    pub focused_program: Option<String>,
+    /// 按前台程序自动选中的生效配置下标。
+    /// 全局配置对所有程序生效，所以总有值。
+    pub effective_index: Option<usize>,
+    /// 生效配置绑定的程序名；全局配置为 null。
     pub armed_program: Option<String>,
     pub hooked: bool,
-    pub settings_path: String,
     /// 配置读取失败的用户可见说明，正常时为 null
     pub load_error: Option<String>,
     pub modes: Vec<ModeOption>,
-    /// 准星叠加层是否可用（窗口创建成功）
-    pub crosshair_available: bool,
-    /// 准星总开关
-    pub crosshair_armed: bool,
-    /// 当前快捷键，null 表示未设置
-    pub hotkey: Option<crate::settings::Hotkey>,
-    /// 快捷键触发模式
-    pub hotkey_mode: crate::settings::HotkeyMode,
-    /// 快捷键当前是否按住（按住类模式下由它决定显示）
-    pub hotkey_held: bool,
-    /// 快捷键的显示名，由后端统一生成，避免前后端两套命名
-    pub hotkey_name: Option<String>,
-    pub enable_hotkey: Option<crate::settings::Hotkey>,
-    pub enable_hotkey_name: Option<String>,
-    /// Raw Input 是否注册成功
-    pub hotkey_registered: bool,
-    pub raw_input_count: u64,
-    pub raw_event_count: u64,
-    pub crosshair_last: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,15 +64,15 @@ pub struct ModeOption {
     pub hint: String,
 }
 
-/// 鼠标键的中文名。编号约定见 `rawinput` 模块。
+/// 鼠标键的显示名。编号约定见 `rawinput` 模块。
 fn mouse_key_name(code: u16) -> &'static str {
     match code {
-        0 => "鼠标左键",
-        1 => "鼠标右键",
-        2 => "鼠标中键",
-        3 => "鼠标侧键 1",
-        4 => "鼠标侧键 2",
-        _ => "鼠标键",
+        0 => "Mouse Left",
+        1 => "Mouse Right",
+        2 => "Mouse Middle",
+        3 => "Mouse Side 1",
+        4 => "Mouse Side 2",
+        _ => "Mouse",
     }
 }
 
@@ -92,7 +80,7 @@ fn mode_options() -> Vec<ModeOption> {
     MappingMode::all()
         .iter()
         .map(|m| ModeOption {
-            value: m.as_settings_str().to_string(),
+            value: serde_json::to_value(m).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(),
             label: m.label().to_string(),
             hint: m.hint().to_string(),
         })
@@ -110,6 +98,9 @@ fn initial_armed(mode: crate::settings::HotkeyMode) -> bool {
 
 /// 草稿映射的标记值：源键为 0（Windows 没有对应的物理键）。
 pub const DRAFT_SCAN: ScanCode = 0;
+
+/// 新建映射的缺省模式：「对向·后按生效」。
+pub const DEFAULT_MAPPING_MODE: MappingMode = MappingMode::Opposite;
 
 /// 这类模式会在目标键上补一条反向映射，因此占用目标键的槽位。
 /// REMAP 是单向的，不占。
@@ -134,9 +125,7 @@ fn mapping_view(m: &Mapping) -> MappingView {
         } else {
             String::new()
         },
-        mode: m.mode.as_settings_str().to_string(),
-        mode_label: m.mode.label().to_string(),
-        draft: !(has_source && has_destination),
+        mode: serde_json::to_value(m.mode).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(),
     }
 }
 
@@ -146,7 +135,13 @@ pub struct App {
     pub settings: Settings,
     pub path: PathBuf,
     pub hook: Arc<HookState>,
+    /// 生效配置绑定的程序名（全局配置或未匹配时为 None）
     pub armed: Option<String>,
+    /// 当前按前台程序解析出的生效配置下标。None 表示没有配置匹配前台，
+    /// 也没有全局兜底配置。
+    pub effective_index: Option<usize>,
+    /// 最近一次轮询到的前台程序名，供界面显示
+    pub focused_program: Option<String>,
     pub guard: Option<win::HookGuard>,
     /// 本次启动是否生成了全新配置。首次运行需要提示用户去托盘找界面，
     /// 否则静默启动看起来像什么都没发生。
@@ -156,14 +151,25 @@ pub struct App {
     pub load_error: Option<String>,
     /// 准星叠加层。创建失败时为 None，功能降级但不影响按键映射。
     pub overlay: Option<Arc<crate::crosshair::Overlay>>,
-    /// 准星总开关。关掉后任何配置的准星都不显示。
-    ///
-    /// Toggle 模式下由快捷键翻转；按住类模式下由"当前是否按住"派生。
+    /// 准星显示开关（显示快捷键派生，不写盘）。
+    /// Toggle 模式下不使用它；按住类模式下由"当前是否按住"派生。
     pub crosshair_armed: bool,
     /// 快捷键当前是否按住。按住类模式靠它决定显示与否。
     pub hotkey_held: bool,
-    /// 最近一次准星渲染的结果，用于界面/诊断
-    pub crosshair_last: String,
+}
+
+/// 按前台程序解析生效配置：同名程序优先，否则回退到全局配置
+/// （`program` 为空的那个）。都没有时返回 None。
+pub fn resolve_effective(profiles: &[Profile], focused: Option<&str>) -> Option<usize> {
+    if let Some(f) = focused {
+        if let Some(i) = profiles
+            .iter()
+            .position(|p| !p.program.is_empty() && p.program.eq_ignore_ascii_case(f))
+        {
+            return Some(i);
+        }
+    }
+    profiles.iter().position(|p| p.program.is_empty())
 }
 
 impl App {
@@ -181,7 +187,7 @@ impl App {
                     // 文件存在但读不出来（截断、版本不符、带 BOM、被占用）。
                     // 接下来任何一次保存都会用默认内容覆盖它，用户此前的
                     // 全部映射就没了。先留一份备份，并让界面提示这件事。
-                    let backup = path.with_extension("socd.bak");
+                    let backup = path.with_extension("json.bak");
                     let _ = std::fs::copy(&path, &backup);
                     load_error = Some(format!(
                         "配置文件读取失败，已备份为 {}。当前显示的是空配置，\
@@ -189,43 +195,30 @@ impl App {
                         backup
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "settings.socd.bak".into())
+                            .unwrap_or_else(|| "settings.json.bak".into())
                     ));
                 }
                 Settings::default()
             }
         };
 
-        // 初始显示状态由触发方式决定：按住类模式从「没按住」开始，
-        // 否则「按住时显示」一启动就亮着，用户还没碰快捷键。
-        let hotkey_mode = settings.hotkey_mode;
         let mut app = App {
             settings,
             path,
             hook: Arc::new(HookState::new()),
             armed: None,
+            effective_index: None,
+            focused_program: None,
             guard: None,
             first_run,
             load_error,
             overlay: crate::crosshair::Overlay::new(),
-            crosshair_armed: initial_armed(hotkey_mode),
+            crosshair_armed: true,
             hotkey_held: false,
-            crosshair_last: String::new(),
         };
 
         if app.settings.profiles.is_empty() {
             app.settings.profiles.push(Profile::new(""));
-        }
-
-        // 按已保存的配置注册准星快捷键。不注册的话重启后快捷键失效，
-        // 用户得重新设一次——而他不会想到要这么做。
-        //
-        // 两个快捷键各自独立：只设了启用键（不用显示键）也是合法用法，
-        // 所以判断条件是「任一非空」，不能只看显示键。
-        if let Some(overlay) = app.overlay.as_ref() {
-            if app.settings.hotkey.is_some() || app.settings.enable_hotkey.is_some() {
-                overlay.set_hotkey(app.settings.hotkey, app.settings.enable_hotkey);
-            }
         }
 
         match win::install(app.hook.clone()) {
@@ -242,19 +235,27 @@ impl App {
         app
     }
 
-    /// Pushes the selected profile into the hook and arms it.
-    pub fn reapply(&mut self) {
-        let idx = self.settings.active_profile_index.min(self.settings.profiles.len() - 1);
-        let profile = &self.settings.profiles[idx];
-
+    /// 把配置装进运行时：映射表、准星快捷键。
+    ///
+    /// `idx` 为 None 表示当前没有任何配置匹配前台程序（只有连全局
+    /// 配置都没有时才可能发生）。
+    ///
+    /// `reset_input_state` 为 true 表示生效配置发生了切换：按住状态
+    /// 清零、显示开关回到该触发方式的初始值。仅仅编辑了配置内容时
+    /// 传 false，不要打断用户正按着的键。
+    fn apply_profile_to_runtime(&mut self, idx: Option<usize>, reset_input_state: bool) {
+        let profile = idx.and_then(|i| self.settings.profiles.get(i));
         {
             // 草稿没有按键，不能进查找表，否则会把扫描码 0 当成真实按键
             let effective: Vec<Mapping> = profile
-                .mappings
-                .iter()
-                .filter(|m| m.source != DRAFT_SCAN && m.destination != DRAFT_SCAN)
-                .copied()
-                .collect();
+                .map(|p| {
+                    p.mappings
+                        .iter()
+                        .filter(|m| m.source != DRAFT_SCAN && m.destination != DRAFT_SCAN)
+                        .copied()
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut m = self.hook.machine.lock().unwrap();
             // 换查找表前先把还按着的目标键松开，再清状态。
             // 顺序不能反：reset 会清掉计数，之后就没法知道该补发哪些 up 了。
@@ -264,35 +265,35 @@ impl App {
             m.table.install(&effective);
             m.keys.reset();
         }
-        self.hook.generation.fetch_add(1, Ordering::Relaxed);
 
-        // 立刻按当前前台判断是否生效，而不是先假定"启用"等下一次轮询纠正。
-        // 否则选中某个程序的配置时，界面会短暂显示"对 X 生效中"——
-        // 即便 X 根本不在前台。
-        self.poll_focus();
+        // 快捷键跟着生效配置走：不同应用可以用不同的键。
+        let (hotkey, enable_hotkey, mode) = profile
+            .map(|p| (p.hotkey, p.enable_hotkey, p.hotkey_mode))
+            .unwrap_or((None, None, HotkeyMode::Toggle));
+        if let Some(overlay) = self.overlay.as_ref() {
+            overlay.set_hotkey(hotkey, enable_hotkey);
+        }
+        if reset_input_state {
+            self.hotkey_held = false;
+            self.crosshair_armed = initial_armed(mode);
+        }
+        self.effective_index = idx;
     }
 
-    /// Called on a timer: enables the hook only while the armed program is focused.
-    pub fn poll_focus(&mut self) {
-        // 快捷键事件来自准星窗口的 Raw Input 监听
-        self.poll_hotkey();
+    /// 按当前前台重新解析并装载生效配置。界面改动配置后调用。
+    pub fn reapply(&mut self) {
+        let focused = win::foreground_program();
+        self.focused_program = focused.clone();
+        let idx = resolve_effective(&self.settings.profiles, focused.as_deref());
+        let switched = idx != self.effective_index;
+        self.apply_profile_to_runtime(idx, switched);
+        self.sync_enabled();
+        self.refresh_crosshair();
+    }
 
-        if self.settings.profiles.is_empty() {
-            return;
-        }
-        let idx = self.settings.active_profile_index.min(self.settings.profiles.len() - 1);
-        let program = &self.settings.profiles[idx].program;
-
-        let should_enable = if program.is_empty() {
-            // 空程序名表示全局配置，始终生效
-            true
-        } else {
-            match win::foreground_program() {
-                Some(focused) => focused.eq_ignore_ascii_case(program),
-                None => false,
-            }
-        };
-
+    /// 根据生效配置更新钩子的启停和 armed 状态。
+    fn sync_enabled(&mut self) {
+        let should_enable = self.effective_index.is_some();
         let was = self.hook.enabled.swap(should_enable, Ordering::Relaxed);
         if was != should_enable {
             // 跨越启停边界：先把还按着的目标键补发 up，再清空状态。
@@ -303,28 +304,49 @@ impl App {
             win::release_injected(&self.hook);
             self.hook.machine.lock().unwrap().keys.reset();
         }
-        // armed 表示"当前实际生效的程序名"，无论启停是否变化都要同步：
-        // 切换配置时 was == should_enable（都未启用），但 armed 必须跟着
-        // 新配置清空，否则界面会显示上一个配置的名字。
-        //
-        // 全局配置没有程序名，armed 保持 None——界面上"对所有程序生效"
-        // 是靠配置本身表达的，不需要再报一个名字。
-        self.armed = if should_enable && !program.is_empty() {
-            Some(program.clone())
-        } else {
-            None
-        };
+        // armed 表示"当前实际生效的程序名"。全局配置没有程序名，armed
+        // 保持 None——界面上"对所有程序生效"靠配置本身表达。
+        self.armed = self
+            .effective_index
+            .and_then(|i| self.settings.profiles.get(i))
+            .filter(|p| !p.program.is_empty())
+            .map(|p| p.program.clone());
+    }
 
-        self.refresh_crosshair(should_enable);
+    /// Called on a timer: resolves the profile bound to the foreground program
+    /// and switches mappings, crosshair and hotkeys to it.
+    pub fn poll_focus(&mut self) {
+        if self.settings.profiles.is_empty() {
+            return;
+        }
+        let focused = win::foreground_program();
+        self.focused_program = focused.clone();
+        let idx = resolve_effective(&self.settings.profiles, focused.as_deref());
+
+        // 前台切到别的应用：换映射表、换准星参数、换快捷键。
+        // 必须先于热键事件处理——事件要按新生效配置的触发方式和状态来解释。
+        if idx != self.effective_index {
+            self.apply_profile_to_runtime(idx, true);
+        }
+        // 快捷键事件来自准星窗口的 Raw Input 监听，按当前生效配置处理
+        self.poll_hotkey();
+        self.sync_enabled();
+        self.refresh_crosshair();
     }
 
     /// 处理准星快捷键事件，按模式更新显示状态。
+    ///
+    /// 事件作用于"当前生效配置"——用户按的是前台应用所对应配置的快捷键。
     fn poll_hotkey(&mut self) {
         let Some(overlay) = self.overlay.clone() else { return };
         let events = overlay.drain_hotkey_events();
         if events.is_empty() {
             return;
         }
+        let Some(idx) = self.effective_index else { return };
+        let Some(mode) = self.settings.profiles.get(idx).map(|p| p.hotkey_mode) else {
+            return;
+        };
 
         // 两个快捷键各管一摊：
         //
@@ -334,17 +356,12 @@ impl App {
         //
         //   Show   —— 总闸打开时的显示控制。不写盘，只在本次运行内有效。
         //             配合"按住显示"，可以用右键开镜时临时显示准星。
-        let mode = self.settings.hotkey_mode;
         let mut enable_dirty = false;
         for ev in events {
             match ev.slot {
                 crate::rawinput::HotkeySlot::Enable => {
                     // 只认按下那一下，按住不放不该连续翻转
                     if ev.down {
-                        let idx = self
-                            .settings
-                            .active_profile_index
-                            .min(self.settings.profiles.len().saturating_sub(1));
                         if let Some(p) = self.settings.profiles.get_mut(idx) {
                             p.crosshair.enabled = !p.crosshair.enabled;
                             enable_dirty = true;
@@ -355,11 +372,11 @@ impl App {
                     self.hotkey_held = ev.down;
                     match mode {
                         // 「切换」模式只认启用键，显示键无效
-                        crate::settings::HotkeyMode::Toggle => {}
-                        crate::settings::HotkeyMode::HoldToHide => {
+                        HotkeyMode::Toggle => {}
+                        HotkeyMode::HoldToHide => {
                             self.crosshair_armed = !ev.down;
                         }
-                        crate::settings::HotkeyMode::HoldToShow => {
+                        HotkeyMode::HoldToShow => {
                             self.crosshair_armed = ev.down;
                         }
                     }
@@ -369,68 +386,38 @@ impl App {
         if enable_dirty {
             let _ = self.save();
         }
-        self.refresh_now();
     }
 
     /// 按当前状态决定准星是否显示、显示成什么样。
     ///
-    /// 三个条件同时满足才显示：
-    ///   1. 总开关打开（开关键可切）
-    ///   2. 当前配置的准星 enabled
-    ///   3. 该配置对应的程序在前台（全局配置则始终满足）
-    ///
-    /// 位置取"鼠标所在显示器"与"前台窗口客户区"的交集——准星只在游戏
-    /// 窗口范围内出现，不会飘到桌面或别的窗口上。
-    fn refresh_crosshair(&mut self, program_focused: bool) {
+    /// 作用对象是前台程序对应的生效配置（全局配置兜底）。三个条件同时满足才显示：
+    ///   1. 配置的准星 enabled（启用快捷键可翻，写盘）
+    ///   2. 显示开关打开（crosshair_armed，显示快捷键可翻，不写盘；切换模式不用它）
+    ///   3. 前台窗口客户区拿得到
+    fn refresh_crosshair(&mut self) {
         let Some(overlay) = self.overlay.clone() else {
             return;
         };
 
-        let idx = self
-            .settings
-            .active_profile_index
-            .min(self.settings.profiles.len().saturating_sub(1));
-        let Some(profile) = self.settings.profiles.get(idx) else {
+        let Some(profile) = self.effective_index.and_then(|i| self.settings.profiles.get(i)) else {
+            overlay.hide();
             return;
         };
 
         let cfg = profile.crosshair;
-        // 全局配置没有 program，任何时候都算"匹配"
-        let matches = profile.program.is_empty() || program_focused;
 
-        // 三个条件同时满足才显示：
-        //   1. 总闸打开（cfg.enabled，启用快捷键可翻，写盘）
-        //   2. 显示开关打开（crosshair_armed，显示快捷键可翻，不写盘）
-        //   3. 该配置对应的程序在前台
-        //
         // 「切换」模式不用显示快捷键——显示与否完全由启用键控制。
         // 这时 crosshair_armed 可能是切模式前的旧值，不该挡住显示。
-        let armed = self.settings.hotkey_mode == crate::settings::HotkeyMode::Toggle
-            || self.crosshair_armed;
+        let armed = profile.hotkey_mode == HotkeyMode::Toggle || self.crosshair_armed;
 
-        if !cfg.is_visible() || !armed || !matches {
+        if !cfg.is_visible() || !armed {
             overlay.hide();
-            self.crosshair_last = format!(
-                "隐藏：enabled={} armed={} matches={}",
-                cfg.enabled,
-                armed,
-                matches
-            );
             return;
         }
 
-        // 全屏游戏可能让 GetClientRect 拿不到有效值，这里把原始数据也记下来，
-        // 出问题时能从界面看出卡在哪一步。
-        let client = match crate::crosshair::foreground_client_rect() {
-            Some(c) => c,
-            None => {
-                overlay.hide();
-                self.crosshair_last = format!(
-                    "隐藏：拿不到前台窗口客户区（hwnd={:#x}）",
-                    crate::crosshair::foreground_hwnd()
-                );
-                return;
-            }
+        let Some(client) = crate::crosshair::foreground_client_rect() else {
+            overlay.hide();
+            return;
         };
 
         // 定位基准是「前台窗口中心所在的显示器」，不是鼠标位置。
@@ -441,11 +428,10 @@ impl App {
             (client.0 + client.2) / 2,
             (client.1 + client.3) / 2,
         );
-        let Some(_monitor) = crate::crosshair::monitor_containing(window_center) else {
+        if crate::crosshair::monitor_containing(window_center).is_none() {
             overlay.hide();
-            self.crosshair_last = "隐藏：拿不到前台窗口所在显示器".into();
             return;
-        };
+        }
 
         // 直接用客户区矩形，不做「与显示器取交集」。
         //
@@ -454,50 +440,17 @@ impl App {
         // 已经在上面确认过落在某块显示器里，画出来本来就不会跑到别处。
         if client.2 <= client.0 || client.3 <= client.1 {
             overlay.hide();
-            self.crosshair_last = format!(
-                "隐藏：客户区尺寸无效 ({},{},{},{})",
-                client.0, client.1, client.2, client.3
-            );
             return;
         }
 
-        self.crosshair_last = overlay.apply(&cfg, Some(client));
+        overlay.apply(&cfg, client);
     }
 
-    /// 立即按当前前台状态刷新一次准星。配置改动后调用。
-    fn refresh_now(&mut self) {
-        let idx = self
-            .settings
-            .active_profile_index
-            .min(self.settings.profiles.len().saturating_sub(1));
-        let focused = self
-            .settings
-            .profiles
-            .get(idx)
-            .map(|p| {
-                p.program.is_empty()
-                    || win::foreground_program()
-                        .map(|f| f.eq_ignore_ascii_case(&p.program))
-                        .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        self.refresh_crosshair(focused);
-    }
-
-    pub fn drain_events(&self) -> Vec<Value> {
-        let mut out = Vec::new();
-        if let Ok(mut ev) = self.hook.events.try_lock() {
-            for e in ev.drain(..) {
-                out.push(json!({
-                    "scan": e.scan,
-                    "name": win::key_name(e.scan),
-                    "down": e.down,
-                    "repeat": e.is_repeat,
-                    "swallowed": e.swallowed,
-                }));
-            }
-        }
-        out
+    fn hotkey_display_name(h: Option<crate::settings::Hotkey>) -> Option<String> {
+        h.map(|h| match h.kind {
+            crate::settings::HotkeyKind::Keyboard => win::key_name(h.code as u32),
+            crate::settings::HotkeyKind::Mouse => mouse_key_name(h.code).to_string(),
+        })
     }
 
     pub fn state_view(&self) -> StateView {
@@ -511,44 +464,24 @@ impl App {
                 .settings
                 .profiles
                 .iter()
-                .enumerate()
-                .map(|(index, p)| ProfileView {
-                    index,
+                .map(|p| ProfileView {
                     program: p.program.clone(),
                     mappings: p.mappings.iter().map(mapping_view).collect(),
                     crosshair: p.crosshair,
+                    hotkey: p.hotkey,
+                    hotkey_name: Self::hotkey_display_name(p.hotkey),
+                    enable_hotkey: p.enable_hotkey,
+                    enable_hotkey_name: Self::hotkey_display_name(p.enable_hotkey),
+                    hotkey_mode: p.hotkey_mode,
                 })
                 .collect(),
             active_index: active,
+            focused_program: self.focused_program.clone(),
+            effective_index: self.effective_index,
             armed_program: self.armed.clone(),
             hooked: self.guard.is_some(),
-            settings_path: self.path.display().to_string(),
             load_error: self.load_error.clone(),
             modes: mode_options(),
-            crosshair_available: self.overlay.is_some(),
-            crosshair_armed: self.crosshair_armed,
-            enable_hotkey_name: self.settings.enable_hotkey.map(|h| match h.kind {
-                crate::settings::HotkeyKind::Keyboard => win::key_name(h.code as u32),
-                crate::settings::HotkeyKind::Mouse => mouse_key_name(h.code).to_string(),
-            }),
-            enable_hotkey: self.settings.enable_hotkey,
-            hotkey_name: self.settings.hotkey.map(|h| match h.kind {
-                crate::settings::HotkeyKind::Keyboard => win::key_name(h.code as u32),
-                crate::settings::HotkeyKind::Mouse => mouse_key_name(h.code).to_string(),
-            }),
-            hotkey: self.settings.hotkey,
-            hotkey_mode: self.settings.hotkey_mode,
-            hotkey_held: self.hotkey_held,
-            hotkey_registered: self
-                .overlay
-                .as_ref()
-                .map(|o| o.raw_registered())
-                .unwrap_or(false),
-            raw_input_count: self.overlay.as_ref()
-                .map(|o| o.raw.input_count.load(Ordering::Relaxed)).unwrap_or(0),
-            raw_event_count: self.overlay.as_ref()
-                .map(|o| o.raw.event_count.load(Ordering::Relaxed)).unwrap_or(0),
-            crosshair_last: self.crosshair_last.clone(),
         }
     }
 
@@ -775,9 +708,7 @@ impl App {
                 if program.is_empty() {
                     return Err("请先填写程序名".into());
                 }
-                // 配置文件是一行一个 `program: xxx`。名字里带换行会写出半截行，
-                // 加载时后半截被当成无效行丢掉；更糟的是构造 `\nPROFILE_END\n
-                // PROFILE_START\nprogram: X` 能凭空多出一个配置。
+                // 程序名会进 JSON 配置和界面标题；换行只是脏数据，直接拒绝。
                 if program.contains(['\n', '\r']) {
                     return Err("程序名不能包含换行".into());
                 }
@@ -829,21 +760,20 @@ impl App {
                 if index >= self.settings.profiles.len() {
                     return Err("这个配置文件不存在，可能已经被删除了".into());
                 }
+                // active_profile_index 只是界面选中的编辑目标。运行时生效配置
+                // 由前台程序决定（effective_index），切标签不影响它，所以不需要
+                // 重装映射表或重置按键状态。
                 self.settings.active_profile_index = index;
                 self.save()?;
-                self.reapply();
                 Ok(self.state()?)
             }
 
             // 新建一条草稿映射。草稿没有按键，不写配置、不进查找表，
             // 等用户按下按键后由 updateMappingBinding 转正。
             "addMapping" => {
-                let mode = payload
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .and_then(MappingMode::from_settings_str)
+                let mode = parse_mode(payload.get("mode"))
                     // 新建的映射默认用「对向·后按生效」：这是这个工具最常用的场景
-                    .unwrap_or(MappingMode::Opposite);
+                    .unwrap_or(DEFAULT_MAPPING_MODE);
 
                 let draft = Mapping {
                     source: DRAFT_SCAN,
@@ -864,13 +794,9 @@ impl App {
             "updateCrosshair" => {
                 // 界面会带上改动发起时的配置下标。拖动滑杆后 90ms 防抖期间
                 // 用户可能已经切到别的配置标签——按"当前选中"写会把这边的
-                // 参数写进另一份配置。带上下标就不会串。
-                let idx = payload
-                    .get("profileIndex")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize)
-                    .unwrap_or(self.settings.active_profile_index)
-                    .min(self.settings.profiles.len().saturating_sub(1));
+                // 参数写进另一份配置。带上下标就不会串；下标越界（配置已删）
+                // 直接报错，不夹到别的配置上。
+                let idx = self.profile_index_from(&payload)?;
                 let payload_cfg = payload.get("crosshair").cloned().unwrap_or(Value::Null);
                 let profile = self
                     .settings
@@ -882,8 +808,8 @@ impl App {
                 if let Some(v) = payload_cfg.get("enabled").and_then(Value::as_bool) {
                     c.enabled = v;
                 }
-                if let Some(v) = payload_cfg.get("style").and_then(Value::as_str) {
-                    if let Some(s) = crate::settings::CrosshairStyle::from_settings_str(v) {
+                if let Some(v) = payload_cfg.get("style") {
+                    if let Ok(s) = serde_json::from_value::<crate::settings::CrosshairStyle>(v.clone()) {
                         c.style = s;
                     }
                 }
@@ -920,7 +846,8 @@ impl App {
                     c.center_dot = v;
                 }
                 if let Some(v) = payload_cfg.get("center_dot_size").and_then(Value::as_u64) {
-                    c.center_dot_size = v.clamp(1, 40) as u32;
+                    // 与界面滑杆和粗细的上限一致（1-20）
+                    c.center_dot_size = v.clamp(1, 20) as u32;
                 }
                 if let Some(v) = payload_cfg.get("offset_x").and_then(Value::as_i64) {
                     c.offset_x = (v as i32).clamp(-4000, 4000);
@@ -933,90 +860,106 @@ impl App {
                     profile.crosshair = c;
                 }
                 self.save()?;
-                self.refresh_now();
+                // 生效配置的准星参数从 settings 现取，刷新一次即可；
+                // 改的是别的配置不影响前台显示。
+                self.refresh_crosshair();
                 Ok(self.state()?)
             }
 
             "setCrosshairKey" => {
                 // hotkey / enableHotkey 二选一，传 null 表示清空。
-                // 两者都是 {kind, code} 结构。
+                // 两者都是 {kind, code} 结构。按配置存储：带 profileIndex
+                // 指定改哪份（界面编辑的那份），缺省为界面选中项。
                 let parse = |key: &str| -> Result<Option<crate::settings::Hotkey>, String> {
                     match payload.get(key) {
                         Some(v) if !v.is_null() => {
-                            let kind = v
-                                .get("kind")
-                                .and_then(Value::as_str)
-                                .and_then(crate::settings::HotkeyKind::from_settings_str)
-                                .ok_or("bad hotkey kind")?;
-                            let code = v
+                            let kind: crate::settings::HotkeyKind =
+                                serde_json::from_value(v.get("kind").cloned().unwrap_or(Value::Null))
+                                    .map_err(|_| "bad hotkey kind".to_string())?;
+                            let raw = v
                                 .get("code")
                                 .and_then(Value::as_u64)
-                                .ok_or("bad hotkey code")? as u16;
-                            Ok(Some(crate::settings::Hotkey { kind, code }))
+                                .ok_or("bad hotkey code")?;
+                            if raw > u16::MAX as u64 {
+                                return Err("快捷键编码超出范围".into());
+                            }
+                            // 鼠标键只有 5 个（左/右/中/侧键1/侧键2）
+                            if kind == crate::settings::HotkeyKind::Mouse && raw > 4 {
+                                return Err("鼠标键编号无效".into());
+                            }
+                            Ok(Some(crate::settings::Hotkey { kind, code: raw as u16 }))
                         }
                         _ => Ok(None),
                     }
                 };
-
-                if payload.get("hotkey").is_some() {
-                    self.settings.hotkey = parse("hotkey")?;
+                let idx = self.profile_index_from(&payload)?;
+                let Some(cur) = self.settings.profiles.get(idx) else {
+                    return Err("这个配置文件不存在，可能已经被删除了".into());
+                };
+                // 先算好新值并完成校验，全部通过后再写回，避免校验失败时
+                // 留下改了一半的内存状态。
+                let new_hotkey = if payload.get("hotkey").is_some() {
+                    parse("hotkey")?
+                } else {
+                    cur.hotkey
+                };
+                let new_enable = if payload.get("enableHotkey").is_some() {
+                    parse("enableHotkey")?
+                } else {
+                    cur.enable_hotkey
+                };
+                // 两个快捷键不能是同一个键：Raw Input 里显示键优先匹配，
+                // 启用键会被完全挡住，设了也没用。
+                if let (Some(h), Some(e)) = (new_hotkey, new_enable) {
+                    if h == e {
+                        return Err("启用快捷键和显示快捷键不能是同一个键".into());
+                    }
                 }
-                if payload.get("enableHotkey").is_some() {
-                    self.settings.enable_hotkey = parse("enableHotkey")?;
-                }
-                if let Some(overlay) = self.overlay.as_ref() {
-                    overlay.set_hotkey(
-                        self.settings.hotkey,
-                        self.settings.enable_hotkey,
-                    );
+                let new_mode = cur.hotkey_mode;
+                if let Some(profile) = self.settings.profiles.get_mut(idx) {
+                    profile.hotkey = new_hotkey;
+                    profile.enable_hotkey = new_enable;
                 }
                 self.save()?;
-                // 换了快捷键，按住状态从零开始。
-                // 按住类模式还要一并复位显示状态：换键前若正按着（准星亮着），
-                // 松开事件不会再到——旧键已不再监听——准星会一直留着。
-                self.hotkey_held = false;
-                if self.settings.hotkey_mode != crate::settings::HotkeyMode::Toggle {
-                    self.crosshair_armed = initial_armed(self.settings.hotkey_mode);
+                // 改的是当前生效配置：重新注册 Raw Input 并复位按住状态。
+                // 换键前若正按着（准星亮着），松开事件不会再到——旧键已不再
+                // 监听——准星会一直留着，所以按住状态必须清零。
+                if self.effective_index == Some(idx) {
+                    if let Some(overlay) = self.overlay.as_ref() {
+                        overlay.set_hotkey(new_hotkey, new_enable);
+                    }
+                    self.hotkey_held = false;
+                    if new_mode != HotkeyMode::Toggle {
+                        self.crosshair_armed = initial_armed(new_mode);
+                    }
+                    self.refresh_crosshair();
                 }
-                self.refresh_now();
                 Ok(self.state()?)
             }
 
             "setHotkeyMode" => {
-                let mode = payload
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .and_then(crate::settings::HotkeyMode::from_settings_str)
-                    .ok_or("bad hotkey mode")?;
-                self.settings.hotkey_mode = mode;
-                // 切模式时按新语义重置显示状态：
-                // 按住类从"没按住"开始，Toggle 保持当前值。
-                self.hotkey_held = false;
-                if mode != crate::settings::HotkeyMode::Toggle {
-                    self.crosshair_armed = initial_armed(mode);
-                }
+                let mode = parse_hotkey_mode(payload.get("mode")).ok_or("bad hotkey mode")?;
+                let idx = self.profile_index_from(&payload)?;
+                let Some(profile) = self.settings.profiles.get_mut(idx) else {
+                    return Err("这个配置文件不存在，可能已经被删除了".into());
+                };
+                profile.hotkey_mode = mode;
                 self.save()?;
-                self.refresh_now();
+                // 切模式时按新语义重置显示状态：按住类从"没按住"开始。
+                // 改的是当前生效配置才需要动运行时状态。
+                if self.effective_index == Some(idx) {
+                    self.hotkey_held = false;
+                    if mode != HotkeyMode::Toggle {
+                        self.crosshair_armed = initial_armed(mode);
+                    }
+                    self.refresh_crosshair();
+                }
                 Ok(self.state()?)
-            }
-
-            "setFullscreenCompatibility" => {
-                // 已移除的命令，保留空实现，避免旧页面缓存发来的请求报错。
-                Ok(self.state()?)
-            }
-
-            "relaunchElevated" => {
-                // 已无需要管理员权限的功能，保留空实现兼容旧页面。
-                Ok(json!({ "launched": false }))
             }
 
             "updateMappingMode" => {
                 let index = payload.get("index").and_then(Value::as_u64).ok_or("missing index")? as usize;
-                let mode = payload
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .and_then(MappingMode::from_settings_str)
-                    .ok_or("bad mode")?;
+                let mode = parse_mode(payload.get("mode")).ok_or("bad mode")?;
                 // 换模式同样会改变占用关系：重映射不占目标槽，对向类要占。
                 // 不校验的话，把 B→D（重映射）改成对向就会和 A→D 抢 D，
                 // 后装的那对镜像装不进去，界面上两条都显示正常却有一条不工作。
@@ -1051,11 +994,7 @@ impl App {
 
             "applyPreset" => {
                 let preset = payload.get("preset").and_then(Value::as_str).ok_or("missing preset")?;
-                let mode = payload
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .and_then(MappingMode::from_settings_str)
-                    .ok_or("bad mode")?;
+                let mode = parse_mode(payload.get("mode")).ok_or("bad mode")?;
                 let mappings = preset_mappings(preset, mode)?;
                 {
                     let profile = self.active_profile_mut()?;
@@ -1068,7 +1007,8 @@ impl App {
 
             "resolveVirtualKey" => {
                 let vk = payload.get("vk").and_then(Value::as_u64).ok_or("missing vk")? as u32;
-                let scan = win::vk_to_scan(vk).ok_or_else(|| format!("unmapped key code {vk}"))?;
+                let scan = win::vk_to_scan(vk)
+                    .ok_or_else(|| "这个按键不在支持的 108 键键盘范围内，无法绑定".to_string())?;
                 Ok(json!({ "scan": scan, "name": win::key_name(scan) }))
             }
 
@@ -1076,11 +1016,7 @@ impl App {
                 let index = payload.get("index").and_then(Value::as_u64).ok_or("missing index")? as usize;
                 let source = payload.get("source").and_then(Value::as_u64).ok_or("missing source")? as ScanCode;
                 let destination = payload.get("destination").and_then(Value::as_u64).ok_or("missing destination")? as ScanCode;
-                let mode = payload
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .and_then(MappingMode::from_settings_str)
-                    .ok_or("bad mode")?;
+                let mode = parse_mode(payload.get("mode")).ok_or("bad mode")?;
                 // 只设了一侧时仍是草稿：不落盘、不进查找表。
                 // 但**校验照做**——按第一个框时就该知道自己是不是白按。
                 //
@@ -1120,86 +1056,6 @@ impl App {
                 Ok(self.state()?)
             }
 
-            // Drives the hook pipeline with a synthetic event, exactly as a real
-            // key would, and reports what the state machine decided. Used by the
-            // self-test; the hook's own callback ignores injected input, so this
-            // is the only way to exercise the path without a real keyboard.
-            "probeKey" => {
-                let scan = payload.get("scan").and_then(Value::as_u64).ok_or("missing scan")? as ScanCode;
-                let down = payload.get("down").and_then(Value::as_bool).ok_or("missing down")?;
-                let mut m = self.hook.machine.lock().unwrap();
-                let is_repeat = m.keys.is_down(scan) && down;
-                let (actions, pass) = {
-                    let crate::win::Machine { table, keys } = &mut *m;
-                    let out = crate::socd::handle_with(
-                        table, keys, scan, down, is_repeat, win::is_modifier_scan(scan),
-                    );
-                    (out.actions, out.pass)
-                };
-                Ok(json!({
-                    "actions": actions.iter().map(|a| match a {
-                        crate::socd::Inject::Down(c) => json!({"down": true, "scan": c, "name": win::key_name(*c)}),
-                        crate::socd::Inject::Up(c) => json!({"down": false, "scan": c, "name": win::key_name(*c)}),
-                    }).collect::<Vec<_>>(),
-                    "swallowed": pass == crate::socd::Pass::Swallow,
-                    "isRepeat": is_repeat,
-                }))
-            }
-
-            // Test hooks: install a mapping set without touching settings.socd,
-            // and clear held-key state between cases.
-            "setMappingsForTest" => {
-                let mappings: Vec<Mapping> = serde_json::from_value(
-                    payload.get("mappings").cloned().ok_or("missing mappings")?,
-                )
-                .map_err(|e| format!("bad mappings: {e}"))?;
-                let mut m = self.hook.machine.lock().unwrap();
-                m.table.install(&mappings);
-                m.keys.reset();
-                // Read back under the same lock: if this is empty the bug is in
-                // install, and if it is not the table is being cleared later.
-                let probe: Vec<Value> = mappings
-                    .iter()
-                    .map(|x| json!({
-                        "src": x.source,
-                        "readback": m.table.get(x.source).map(|y| y.destination),
-                    }))
-                    .collect();
-                Ok(json!({ "installed": mappings.len(), "probe": probe }))
-            }
-
-            "probeDump" => {
-                let m = self.hook.machine.lock().unwrap();
-                let a = m.table.get(0x1E);
-                let d = m.table.get(0x20);
-                Ok(json!({
-                    "a": a.map(|x| json!({"src": x.source, "dst": x.destination, "mode": x.mode})),
-                    "d": d.map(|x| json!({"src": x.source, "dst": x.destination, "mode": x.mode})),
-                    "a_down": m.keys.is_down(0x1E),
-                    "d_down": m.keys.is_down(0x20),
-                }))
-            }
-
-            "probeReset" => {
-                self.hook.machine.lock().unwrap().keys.reset();
-                Ok(json!({ "reset": true }))
-            }
-
-            "setAcceptInjected" => {
-                let v = payload.get("value").and_then(Value::as_bool).unwrap_or(false);
-                self.hook.accept_injected.store(v, Ordering::Relaxed);
-                Ok(json!({ "acceptInjected": v }))
-            }
-
-            "hookStats" => Ok(json!({
-                "enabled": self.hook.enabled.load(Ordering::Relaxed),
-                "totalEvents": self.hook.total_events.load(Ordering::Relaxed),
-                "lastScan": self.hook.last_event_scan.load(Ordering::Relaxed),
-                "generation": self.hook.generation.load(Ordering::Relaxed),
-            })),
-
-            "drainEvents" => Ok(json!({ "events": self.drain_events() })),
-
             other => Err(format!("unknown command: {other}")),
         }
     }
@@ -1215,6 +1071,43 @@ impl App {
             .min(self.settings.profiles.len().saturating_sub(1));
         self.settings.profiles.get_mut(idx).ok_or_else(|| "no profile".into())
     }
+
+    /// 解析命令里带的 `profileIndex`：缺省用界面当前选中项；带了但越界要报错，
+    /// 不能悄悄夹到最后一个配置上（界面在防抖请求未发出时删掉配置就会带旧下标）。
+    fn profile_index_from(&self, payload: &Value) -> Result<usize, String> {
+        resolve_profile_index(
+            payload.get("profileIndex"),
+            self.settings.profiles.len(),
+            self.settings.active_profile_index,
+        )
+    }
+}
+
+/// `profileIndex` 解析规则（纯函数，可单测）。
+fn resolve_profile_index(
+    requested: Option<&Value>,
+    profile_count: usize,
+    active: usize,
+) -> Result<usize, String> {
+    match requested.and_then(Value::as_u64) {
+        Some(v) => {
+            let idx = v as usize;
+            if idx >= profile_count {
+                return Err("这个配置文件不存在，可能已经被删除了".into());
+            }
+            Ok(idx)
+        }
+        None => Ok(active.min(profile_count.saturating_sub(1))),
+    }
+}
+
+/// 从 JSON 值解析枚举（界面传来的 mode/style 等）。
+fn parse_mode(v: Option<&Value>) -> Option<MappingMode> {
+    v.and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+fn parse_hotkey_mode(v: Option<&Value>) -> Option<HotkeyMode> {
+    v.and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
 /// WASD and arrow presets, mirroring the original's two opposite pairs.
@@ -1268,6 +1161,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resolve_prefers_exact_program_then_global() {
+        let mut a = Profile::new("gameA.exe");
+        a.crosshair.enabled = true;
+        let mut b = Profile::new("GAMEB.EXE");
+        b.hotkey_mode = HotkeyMode::HoldToShow;
+        let g = Profile::new("");
+        let profiles = vec![a, g, b];
+
+        // 匹配到同名 program（忽略大小写）
+        assert_eq!(resolve_effective(&profiles, Some("gamea.exe")), Some(0));
+        assert_eq!(resolve_effective(&profiles, Some("gameB.exe")), Some(2));
+        // 没有同名配置：回退全局
+        assert_eq!(resolve_effective(&profiles, Some("other.exe")), Some(1));
+        // 拿不到前台：同样回退全局
+        assert_eq!(resolve_effective(&profiles, None), Some(1));
+    }
+
+    #[test]
+    fn resolve_without_global_returns_none_for_unknown() {
+        let profiles = vec![Profile::new("gameA.exe")];
+        assert_eq!(resolve_effective(&profiles, Some("gameA.exe")), Some(0));
+        assert_eq!(resolve_effective(&profiles, Some("other.exe")), None);
+        assert_eq!(resolve_effective(&profiles, None), None);
+    }
+
+    #[test]
+    fn resolve_prefers_named_over_global_even_if_global_is_first() {
+        let profiles = vec![Profile::new(""), Profile::new("gameA.exe")];
+        assert_eq!(resolve_effective(&profiles, Some("gameA.exe")), Some(1));
+        assert_eq!(resolve_effective(&profiles, Some("other.exe")), Some(0));
+    }
+
+    #[test]
+    fn initial_armed_matches_mode() {
+        assert!(initial_armed(HotkeyMode::Toggle));
+        assert!(initial_armed(HotkeyMode::HoldToHide));
+        assert!(!initial_armed(HotkeyMode::HoldToShow));
+    }
+
+    #[test]
     fn presets_have_two_pairs() {
         let m = preset_mappings("wasd", MappingMode::Opposite).unwrap();
         assert_eq!(m.len(), 4);
@@ -1293,9 +1226,29 @@ mod tests {
     }
 
     #[test]
+    fn default_mapping_mode_is_opposite() {
+        assert_eq!(DEFAULT_MAPPING_MODE, MappingMode::Opposite);
+    }
+
+    #[test]
+    fn resolve_profile_index_rejects_out_of_range() {
+        // 越界报错而不是夹到最后一个配置
+        let payload = serde_json::json!({ "profileIndex": 5 });
+        assert!(resolve_profile_index(payload.get("profileIndex"), 2, 0).is_err());
+        let payload = serde_json::json!({ "profileIndex": 1 });
+        assert_eq!(resolve_profile_index(payload.get("profileIndex"), 2, 0), Ok(1));
+        // 缺省用当前选中（并夹到合法范围）
+        assert_eq!(resolve_profile_index(None, 2, 1), Ok(1));
+        assert_eq!(resolve_profile_index(None, 2, 99), Ok(1));
+        assert_eq!(resolve_profile_index(None, 0, 0), Ok(0));
+    }
+
+    #[test]
     fn mode_strings_roundtrip() {
         for m in MappingMode::all() {
-            assert_eq!(MappingMode::from_settings_str(m.as_settings_str()), Some(m));
+            let v = serde_json::to_value(m).unwrap();
+            let back: MappingMode = serde_json::from_value(v).unwrap();
+            assert_eq!(back, m);
         }
     }
 

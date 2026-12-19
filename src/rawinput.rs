@@ -72,12 +72,6 @@ pub enum HotkeySlot {
 /// 钩子状态的共享位：窗口过程把事件写进来，主线程取走。
 /// 用 `Mutex<Vec>` 而不是队列库，事件极少（只在按开关键时）。
 pub struct RawInputState {
-    /// 最近一次注册是否成功，供界面诊断
-    pub last_ok: AtomicBool,
-    /// 收到的 WM_INPUT 总数（诊断用）
-    pub input_count: std::sync::atomic::AtomicU64,
-    /// 解析出的事件数（诊断用）
-    pub event_count: std::sync::atomic::AtomicU64,
     /// 当前监听的两个快捷键。任一变化时重新注册设备。
     pub hotkey: std::sync::Mutex<Option<Hotkey>>,
     pub enable_hotkey: std::sync::Mutex<Option<Hotkey>>,
@@ -97,9 +91,6 @@ pub struct RawInputState {
 impl Default for RawInputState {
     fn default() -> Self {
         RawInputState {
-            last_ok: AtomicBool::new(false),
-            input_count: std::sync::atomic::AtomicU64::new(0),
-            event_count: std::sync::atomic::AtomicU64::new(0),
             hotkey: std::sync::Mutex::new(None),
             enable_hotkey: std::sync::Mutex::new(None),
             events: std::sync::Mutex::new(Vec::new()),
@@ -143,21 +134,15 @@ pub fn reconfigure(
     let kb_on = state.registered_kb.swap(want_kb, Ordering::Relaxed);
     let mouse_on = state.registered_mouse.swap(want_mouse, Ordering::Relaxed);
 
-    let mut ok = true;
     if kb_on != want_kb {
-        ok &= set_device(hwnd, true, want_kb);
+        set_device(hwnd, true, want_kb);
     }
     if mouse_on != want_mouse {
-        ok &= set_device(hwnd, false, want_mouse);
+        set_device(hwnd, false, want_mouse);
     }
-    state.last_ok.store(ok, Ordering::Relaxed);
-    crate::logging::warn(&format!(
-        "准星快捷键注册: hwnd={:?} kb={} mouse={} ok={}",
-        hwnd, want_kb, want_mouse, ok
-    ));
 }
 
-fn set_device(hwnd: HWND, keyboard: bool, enable: bool) -> bool {
+fn set_device(hwnd: HWND, keyboard: bool, enable: bool) {
     let usage_page = if keyboard { 0x01 } else { 0x01 };
     let usage = if keyboard { 0x06 } else { 0x02 }; // 键盘=6，鼠标=2
 
@@ -175,26 +160,16 @@ fn set_device(hwnd: HWND, keyboard: bool, enable: bool) -> bool {
     };
 
     unsafe {
-        let ok = RegisterRawInputDevices(
+        RegisterRawInputDevices(
             &device,
             1,
             std::mem::size_of::<RAWINPUTDEVICE>() as u32,
         );
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            crate::logging::warn(&format!(
-                "RegisterRawInputDevices 失败 (kind={} enable={}): {err}",
-                if keyboard { "kb" } else { "mouse" },
-                enable
-            ));
-        }
-        ok != 0
     }
 }
 
 /// 窗口过程里调用：解析 `WM_INPUT`，把匹配的事件推进队列。
 pub fn handle_wm_input(lparam: LPARAM, state: &RawInputState) {
-    state.input_count.fetch_add(1, Ordering::Relaxed);
     let show_key = state.hotkey.lock().ok().and_then(|h| *h);
     let enable_key = state.enable_hotkey.lock().ok().and_then(|h| *h);
     if show_key.is_none() && enable_key.is_none() {
@@ -299,7 +274,6 @@ pub fn handle_wm_input(lparam: LPARAM, state: &RawInputState) {
     if let Ok(mut q) = state.events.lock() {
         if q.len() < 32 {
             q.push(event);
-            state.event_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

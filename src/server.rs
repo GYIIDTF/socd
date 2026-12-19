@@ -24,12 +24,9 @@ const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
 /// 启动服务并返回端口。端口交给调用方写进 URL 打开浏览器。
-///
-/// `port` 为 0 时由系统分配（正常启动）。自动化测试用 `--port` 固定端口，
-/// 否则无法得知该连哪里。
-pub fn serve(app: Arc<Mutex<App>>, token: String, port: u16) -> std::io::Result<u16> {
+pub fn serve(app: Arc<Mutex<App>>, token: String) -> std::io::Result<u16> {
     // 端口交给系统分配：固定端口既容易冲突，也更容易被别的页面猜到
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
 
     // 并发上限：界面只会开一两个连接，超出的一律直接关掉。

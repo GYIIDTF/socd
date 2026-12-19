@@ -246,18 +246,14 @@ impl Overlay {
         }
     }
 
-    /// 按当前配置重绘。`target` 是要覆盖的窗口区域，None 表示屏幕中心。
-    pub fn apply(&self, cfg: &Crosshair, target: Option<(i32, i32, i32, i32)>) -> String {
-        if !cfg.is_visible() || target.is_none() {
-            self.hide();
-            return format!("跳过：visible={} target={:?}", cfg.is_visible(), target);
-        }
-        let (left, top, right, bottom) = target.unwrap();
+    /// 按当前配置重绘到 `target` 矩形（左, 上, 右, 下）。
+    pub fn apply(&self, cfg: &Crosshair, target: (i32, i32, i32, i32)) {
+        let (left, top, right, bottom) = target;
         let width = right - left;
         let height = bottom - top;
-        if width <= 0 || height <= 0 {
+        if !cfg.is_visible() || width <= 0 || height <= 0 {
             self.hide();
-            return format!("跳过：尺寸 {width}x{height}");
+            return;
         }
 
         // 画布只覆盖准星本身，不铺满整个窗口——省内存也省合成开销。
@@ -267,19 +263,11 @@ impl Overlay {
         // 定位）重合，不再差半格。
         //
         // 以前用奇数边长，中心只能在某个像素的正中心（x+0.5），
-        // 和按像素边界画的准星恒差半格，与线宽奇偶无关。
+        // 和按像素边界画的准星恒差半格，与粗细奇偶无关。
         //
         // 中心点可能比四段线更靠里也可能更大，所以画布至少要有中心点
         // 那么大，否则会被裁掉一角。
-        let shape_extent = (cfg.gap + cfg.size + cfg.outline + cfg.thickness + 2) as i32;
-        // 中心点有独立尺寸，描边时半径再加一个描边宽度，
-        // 否则外圈会被画布裁掉。
-        let dot_extent = if cfg.center_dot {
-            (cfg.center_dot_size + cfg.outline * 2 + 2) as i32
-        } else {
-            0
-        };
-        let extent = shape_extent.max(dot_extent);
+        let extent = shape_extent(cfg) as i32;
         let canvas: i32 = (extent * 2).max(8);
 
         // 准星放在窗口（或屏幕）正中，再加上用户设定的物理像素偏移。
@@ -319,7 +307,7 @@ impl Overlay {
                     // 位置没变不代表层级没变：游戏切全屏时会把自己重新置顶，
                     // 压在准星上面。这里顺手把层级再抢回来。
                     self.reassert_topmost();
-                    return format!("未变 ({cx},{cy}) {canvas}x{canvas}");
+                    return;
                 }
             }
         }
@@ -334,7 +322,7 @@ impl Overlay {
         }
         let Some(surface) = guard.as_mut() else {
             self.hide();
-            return "跳过：Surface 创建失败".to_string();
+            return;
         };
 
         // 画布尺寸变了必须重画（旧位图已丢弃）；配置变了也要重画。
@@ -378,8 +366,7 @@ impl Overlay {
                 ULW_ALPHA,
             );
             if ok == 0 {
-                let err = std::io::Error::last_os_error();
-                return format!("UpdateLayeredWindow 失败: {err}");
+                return;
             }
             if !self.visible.swap(true, Ordering::Relaxed) {
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -407,7 +394,6 @@ impl Overlay {
                 *state = Some((*cfg, canvas, cx, cy));
             }
         }
-        format!("绘制于 ({cx},{cy}) {canvas}x{canvas}")
     }
 
     pub fn hide(&self) {
@@ -472,11 +458,6 @@ impl Overlay {
         crate::rawinput::reconfigure(self.hwnd, &self.raw, hotkey, enable_hotkey);
     }
 
-    /// Raw Input 是否注册成功（诊断用）。
-    pub fn raw_registered(&self) -> bool {
-        self.raw.last_ok.load(Ordering::Relaxed)
-    }
-
     /// 取走待处理的开关键事件。
     pub fn drain_hotkey_events(&self) -> Vec<crate::rawinput::KeyEvent> {
         crate::rawinput::drain(&self.raw)
@@ -512,15 +493,42 @@ unsafe extern "system" fn wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+/// 准星从中心到最远边缘的距离（画布半径用，不含安全余量）。
+///
+/// 语义与界面文案一致：
+///   * 十字/T 形：间距的一半 + 长度
+///   * 圆环：圆环半径（直径的一半）
+///   * 圆点：圆点半径（粗细的一半）
+fn shape_reach(cfg: &Crosshair) -> u32 {
+    let reach = match cfg.style {
+        CrosshairStyle::Ring => cfg.size.max(1) / 2,
+        CrosshairStyle::Dot => cfg.thickness.max(1) / 2,
+        _ => cfg.gap / 2 + cfg.size.max(1),
+    };
+    // 描边向外各加 outline，再留 thickness 与像素对齐余量
+    reach + cfg.outline + cfg.thickness + 2
+}
+
+/// 把准星画进像素缓冲所需的半径：图形半径与中心点半径取大。
+fn shape_extent(cfg: &Crosshair) -> u32 {
+    let mut extent = shape_reach(cfg);
+    if cfg.center_dot {
+        let dot = cfg.center_dot_size + cfg.outline * 2 + 2;
+        extent = extent.max(dot);
+    }
+    extent
+}
+
 /// 把准星画进像素缓冲。
 ///
 /// 用距离场 + 4× 超采样：每个像素取四个子采样点，统计落在图形内的比例，
 /// 作为该像素的 alpha。这样圆环和斜边边缘是平滑的，不是锯齿。
 ///
 /// 参数语义（和界面上的滑杆对应）：
-///   * `gap`     中心到线条起点的距离
-///   * `size`    线条总长度
-///   * `thickness` 线宽
+///   * `gap`       间距：两侧线段内端之间的距离，半宽是 gap/2
+///   * `size`      十字/T 形：每条臂的长度；
+///                 圆环：圆环直径（半径是 size/2）
+///   * `thickness` 粗细；圆点样式下是圆点直径
 fn draw(surface: &mut Surface, cfg: &Crosshair) {
     surface.clear();
     let w = surface.width;
@@ -529,7 +537,12 @@ fn draw(surface: &mut Surface, cfg: &Crosshair) {
     let center_y = h as f32 / 2.0;
 
     let half_width = cfg.thickness.max(1) as f32 / 2.0;
-    let radius = cfg.size.max(1) as f32 / 2.0;
+    // inside() 里十字/T 的半径参数是"长度"（从 gap 边缘往外的长度），
+    // 圆环模式下是半径。两种语义在这里统一换算。
+    let radius = match cfg.style {
+        CrosshairStyle::Ring => cfg.size.max(1) as f32 / 2.0,
+        _ => cfg.size.max(1) as f32,
+    };
     let gap = cfg.gap as f32 / 2.0;
     let dot_radius = (cfg.thickness.max(1) as f32 / 2.0).max(1.0);
 
@@ -658,12 +671,6 @@ pub fn monitor_containing(point: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-/// 当前前台窗口句柄，仅用于诊断。
-pub fn foreground_hwnd() -> usize {
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    unsafe { GetForegroundWindow() as usize }
-}
-
 /// 前台窗口的客户区矩形（屏幕坐标）。准星只在它范围内生效。
 ///
 /// 优先用 DWM 的可见边界（`DWMWA_EXTENDED_FRAME_BOUNDS`）。
@@ -721,7 +728,7 @@ pub fn foreground_client_rect() -> Option<(i32, i32, i32, i32)> {
 mod tests {
     use super::*;
 
-    // 常用几何：线宽 2 → hw=1，长度 10 → r=5，中心间距 4 → g=2
+    // 常用几何：粗细 2 → hw=1，长度 5（圆环半径 5），间距 4 → g=2
     const HW: f32 = 1.0;
     const R: f32 = 5.0;
     const G: f32 = 2.0;
@@ -741,7 +748,7 @@ mod tests {
         assert!(is(CrosshairStyle::Cross, 0.0, -5.0), "下臂");
         assert!(is(CrosshairStyle::Cross, 5.0, 0.0), "右臂");
         assert!(is(CrosshairStyle::Cross, -5.0, 0.0), "左臂");
-        // 臂长到 gap+size 为止
+        // 臂从间距边缘延伸到 gap/2 + 长度 为止
         assert!(is(CrosshairStyle::Cross, 0.0, G + R - 0.1), "臂的末端仍在");
         assert!(!is(CrosshairStyle::Cross, 0.0, G + R + 0.5), "臂外没有线");
     }
@@ -772,32 +779,61 @@ mod tests {
     }
 
     #[test]
+    fn arm_length_is_literal() {
+        // 界面上的「长度」就是一条臂从间距边缘到末端的长度（圆环直接是直径），
+        // 不是"穿过中心的整条线长"。用真实参数值验证一次：
+        // gap=4（半宽 2）、长度 10 → 臂占 2..12；圆环直径 10 → 半径 5。
+        let cross = Crosshair { style: CrosshairStyle::Cross, gap: 4, size: 10, ..Crosshair::default() };
+        let arm_r = match cross.style { CrosshairStyle::Ring => cross.size as f32 / 2.0, _ => cross.size as f32 };
+        let gap_r = cross.gap as f32 / 2.0;
+        assert!(inside(CrosshairStyle::Cross, 0.0, gap_r + 0.5, 1.0, arm_r, gap_r, 1.0));
+        assert!(inside(CrosshairStyle::Cross, 0.0, gap_r + arm_r - 0.1, 1.0, arm_r, gap_r, 1.0));
+        assert!(!inside(CrosshairStyle::Cross, 0.0, gap_r + arm_r + 0.1, 1.0, arm_r, gap_r, 1.0));
+        assert!(!inside(CrosshairStyle::Cross, 0.0, gap_r - 0.1, 1.0, arm_r, gap_r, 1.0));
+
+        // 圆环：size=10 → 半径 5，环上 5 处命中，中心不命中
+        let ring = Crosshair { style: CrosshairStyle::Ring, size: 10, ..Crosshair::default() };
+        let ring_r = ring.size as f32 / 2.0;
+        assert!(inside(CrosshairStyle::Ring, ring_r, 0.0, 1.0, ring_r, 0.0, 1.0));
+        // hw=1 时环带宽 ±1px，半径 +2 才在环外
+        assert!(!inside(CrosshairStyle::Ring, ring_r + 2.0, 0.0, 1.0, ring_r, 0.0, 1.0));
+    }
+
+    #[test]
     fn draw_stays_inside_canvas() {
-        // 画布尺寸按 gap+size+outline+thickness 算，图形不能超出——
+        // 画布尺寸按 gap/2 + size + outline + thickness 算，图形不能超出——
         // 超出的部分会被裁掉，准星看起来就是缺了一截。
-        let cfg = Crosshair {
-            gap: 4,
-            size: 10,
-            outline: 2,
-            thickness: 3,
-            ..Crosshair::default()
-        };
-        let extent = (cfg.gap + cfg.size + cfg.outline + cfg.thickness + 2) as i32;
-        let canvas = (extent * 2).max(8);
-        let half = canvas as f32 / 2.0;
+        for style in [CrosshairStyle::Cross, CrosshairStyle::TShape, CrosshairStyle::Ring] {
+            let cfg = Crosshair {
+                style,
+                gap: 4,
+                size: 10,
+                outline: 2,
+                thickness: 3,
+                ..Crosshair::default()
+            };
+            let extent = shape_extent(&cfg) as i32;
+            let canvas = (extent * 2).max(8);
+            let half = canvas as f32 / 2.0;
 
-        let hw = cfg.thickness as f32 / 2.0 + cfg.outline as f32;
-        let reach = cfg.gap as f32 / 2.0 + cfg.size as f32 / 2.0 + cfg.outline as f32;
-        assert!(reach + hw <= half + 1.0, "图形半径 {reach}+{hw} 超出画布半宽 {half}");
+            let hw = cfg.thickness as f32 / 2.0 + cfg.outline as f32;
+            // 最远点：十字/T 形到 gap/2 + 长度 + 描边；圆环到半径 + 描边
+            let reach = match style {
+                CrosshairStyle::Ring => cfg.size as f32 / 2.0 + cfg.outline as f32,
+                _ => cfg.gap as f32 / 2.0 + cfg.size as f32 + cfg.outline as f32,
+            };
+            assert!(reach <= half, "图形半径 {reach} 超出画布半宽 {half}");
+            assert!(hw <= half, "粗细+描边 {hw} 超出画布半宽 {half}");
 
-        // 每个方向上的最远点都要落在画布内
-        for (x, y) in [
-            (0.0f32, -reach),
-            (0.0, reach),
-            (reach, 0.0),
-            (-reach, 0.0),
-        ] {
-            assert!(x.abs() + hw <= half + 1.0 && y.abs() + hw <= half + 1.0);
+            // 每个方向上的最远点都要落在画布内
+            for (x, y) in [
+                (0.0f32, -reach),
+                (0.0, reach),
+                (reach, 0.0),
+                (-reach, 0.0),
+            ] {
+                assert!(x.abs() <= half && y.abs() <= half, "({x},{y}) 在画布外");
+            }
         }
     }
 

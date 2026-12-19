@@ -47,4 +47,4 @@ echo
 echo "产物:"
 ls -lh "$OUT/SOCD.exe"
 echo
-echo "分发时只需要这一个文件。配置在首次运行时生成于 exe 旁的 Data/settings.socd。"
+echo "分发时只需要这一个文件。配置在首次运行时生成于 exe 旁的 Data/settings.json。"

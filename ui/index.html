@@ -662,6 +662,8 @@
     color: var(--ink-2);
   }
 
+  .ch-row.disabled-row .ch-label { opacity: .4; }
+
   .ch-field {
     display: flex;
     align-items: center;
@@ -805,19 +807,12 @@
 
   .switch:disabled { opacity: .4; cursor: not-allowed; }
 
-  /* 滑杆旁边的说明文字 */
-  .ch-hint-inline {
-    font-size: 11.5px;
-    color: var(--ink-4);
-  }
-
   .ch-axis {
     font-size: 12px;
     color: var(--ink-5);
     flex: none;
   }
 
-  /* 中心点的开关和滑杆在同一行 */
   .ch-field .switch { flex: none; }
   .ch-field input[type="range"]:disabled {
     opacity: .4;
@@ -1724,6 +1719,15 @@
 
       <div class="crosshair-panel" id="crosshair-panel" hidden>
         <div class="ch-row">
+          <label class="ch-label">准星</label>
+          <div class="ch-field">
+            <button class="switch" id="ch-enabled" role="switch" aria-checked="false">
+              <span class="knob"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="ch-row">
           <label class="ch-label">启用快捷键</label>
           <div class="ch-field">
             <button class="cap ch-key" id="ch-enable-key" data-side="key">未设置</button>
@@ -1776,13 +1780,19 @@
             <button class="switch" id="ch-center-dot" role="switch" aria-checked="false">
               <span class="knob"></span>
             </button>
+          </div>
+        </div>
+
+        <div class="ch-row">
+          <label class="ch-label">中心点大小</label>
+          <div class="ch-field">
             <input type="range" id="ch-center-dot-size" min="1" max="20" step="1">
             <output id="ch-center-dot-size-val"></output>
           </div>
         </div>
 
         <div class="ch-row">
-          <label class="ch-label">线宽</label>
+          <label class="ch-label">粗细</label>
           <div class="ch-field">
             <input type="range" id="ch-thickness" min="1" max="20" step="1">
             <output id="ch-thickness-val"></output>
@@ -1790,7 +1800,7 @@
         </div>
 
         <div class="ch-row">
-          <label class="ch-label">中心间距</label>
+          <label class="ch-label">间距</label>
           <div class="ch-field">
             <input type="range" id="ch-gap" min="0" max="100" step="1">
             <output id="ch-gap-val"></output>
@@ -1853,7 +1863,7 @@
   <div class="dialog">
     <div class="dialog-head">
       <div class="dialog-title">新建配置</div>
-      <div class="dialog-desc">选择一个正在运行的程序。映射只在它位于前台时生效。</div>
+      <div class="dialog-desc">选择一个正在运行的程序。它在前台时自动启用这份配置的映射、准星和快捷键。</div>
     </div>
 
     <div class="field">
@@ -1926,23 +1936,21 @@ function esc(s) {
 }
 
 const CH_STYLES = [
-  { value: "CROSS", label: "十字" },
-  { value: "DOT", label: "圆点" },
-  { value: "RING", label: "圆环" },
-  { value: "T_SHAPE", label: "T 形" },
+  { value: "cross", label: "十字" },
+  { value: "dot", label: "圆点" },
+  { value: "ring", label: "圆环" },
+  { value: "tShape", label: "T 形" },
 ];
 
 // 常用准星色。刻意避开荧光绿/亮粉——那种颜色在某些游戏里
 // 容易和"外挂提示色"混为一谈。
 const HOTKEY_MODES = [
-  { value: "TOGGLE", label: "切换" },
-  { value: "HOLD_TO_HIDE", label: "按住隐藏" },
-  { value: "HOLD_TO_SHOW", label: "按住显示" },
+  { value: "toggle", label: "切换" },
+  { value: "holdToHide", label: "按住隐藏" },
+  { value: "holdToShow", label: "按住显示" },
 ];
 
-const MOUSE_KEY_NAMES = ["左键", "右键", "中键", "侧键 1", "侧键 2"];
-
-// 预设色。第一个是默认值。
+// 预设色。第二项绿色是默认值（与后端 Crosshair::default 一致）。
 const CH_COLORS = [
   [255, 255, 255],
   [0, 255, 120],
@@ -1953,10 +1961,10 @@ const CH_COLORS = [
 ];
 
 const MODE_SHORT = {
-  REMAP: "重映射",
-  OPPOSITE: "后按生效",
-  OPPOSITE_NO_REPRESS: "不重按",
-  NEUTRAL: "相互抵消",
+  remap: "重映射",
+  opposite: "后按生效",
+  oppositeNoRepress: "不重按",
+  neutral: "相互抵消",
 };
 
 /* =============== 渲染 =============== */
@@ -1986,17 +1994,32 @@ function renderStatus() {
   chip.classList.remove("fault");
   chip.removeAttribute("title");
 
+  // 生效配置由前台程序决定，与界面选中的标签无关。
+  // 有同名配置时生效的是它；否则回退到全局配置。
+  const eff = state.effectiveIndex;
+  const effProfile = eff !== null && eff !== undefined ? state.profiles[eff] : null;
+  const focused = state.focusedProgram;
   const armed = state.armedProgram;
 
-  // 全局配置对所有程序生效，没有"等待目标程序"这回事
-  const cur = state.profiles[state.activeIndex];
-  const isGlobal = cur && !cur.program;
-  chip.style.display = isGlobal ? "none" : "";
+  // 只有全局配置时没有"切换"可言，不占顶栏
+  const hasNamed = state.profiles.some(p => p.program);
+  if (!hasNamed) {
+    chip.style.display = "none";
+    return;
+  }
 
-  if (isGlobal) return;
+  chip.style.display = "";
+  chip.classList.toggle("on", !!armed || (!!effProfile && !effProfile.program));
 
-  chip.classList.toggle("on", !!armed);
-  label.textContent = armed ? `对 ${armed} 生效中` : "等待目标程序";
+  if (armed) {
+    label.textContent = `对 ${armed} 生效中`;
+  } else if (effProfile) {
+    // 生效的是全局兜底配置
+    label.textContent = focused ? `全局兜底（${focused}）` : "全局兜底生效中";
+    chip.title = "前台程序没有专属配置，使用全局配置";
+  } else {
+    label.textContent = focused ? `无匹配配置（${focused}）` : "等待目标程序";
+  }
 }
 
 function renderTabs() {
@@ -2005,7 +2028,8 @@ function renderTabs() {
 
   state.profiles.forEach((p, i) => {
     const isActive = i === state.activeIndex;
-    const isLive = !!p.program && p.program === state.armedProgram;
+    // 「live」= 这个配置就是当前前台程序对应的生效配置
+    const isLive = state.effectiveIndex === i;
     const tab = document.createElement("div");
     tab.className = "tab"
       + (isActive ? " active" : "")
@@ -2014,7 +2038,8 @@ function renderTabs() {
     tab.innerHTML =
       `<span class="led"></span>` +
       `<span class="tab-name">${esc(p.program || "全局")}</span>`;
-    tab.title = p.program || "全局 · 对所有程序生效";
+    tab.title = (p.program || "全局 · 对所有程序生效")
+      + (isLive ? (p.program ? " · 当前生效" : " · 当前生效（兜底）") : "");
     tab.onclick = () => selectProfile(i);
     host.appendChild(tab);
   });
@@ -2088,7 +2113,7 @@ function renderRows() {
   }
 
   profile.mappings.forEach((m, i) => {
-    const isOpposite = m.mode !== "REMAP";
+    const isOpposite = m.mode !== "remap";
     const capSrc = capture && capture.mappingIndex === i && capture.side === "source";
     const capDst = capture && capture.mappingIndex === i && capture.side === "destination";
 
@@ -2225,6 +2250,14 @@ function renderCrosshair() {
   if (panel.hidden) return;
   const c = chConfig();
   if (!c) return;
+  // 快捷键与触发方式同样跟配置走：编辑的是当前选中的这份配置
+  const profile = activeProfile();
+  if (!profile) return;
+
+  // 启用开关（准星总闸，写盘）
+  const enabledBtn = document.getElementById("ch-enabled");
+  enabledBtn.setAttribute("aria-checked", c.enabled ? "true" : "false");
+  enabledBtn.onclick = () => pushCrosshair({ enabled: !chConfig().enabled });
 
   // 样式
   const styleHost = document.getElementById("ch-style");
@@ -2289,11 +2322,19 @@ function renderCrosshair() {
   // 这时把开关和尺寸滑杆一起置灰。
   const dotBtn = document.getElementById("ch-center-dot");
   const dotSizeEl = document.getElementById("ch-center-dot-size");
-  const isDotStyle = c.style === "DOT";
+  const isDotStyle = c.style === "dot";
   dotBtn.setAttribute("aria-checked", c.center_dot && !isDotStyle ? "true" : "false");
   dotBtn.disabled = isDotStyle;
   dotSizeEl.disabled = isDotStyle || !c.center_dot;
   dotBtn.onclick = () => pushCrosshair({ center_dot: !c.center_dot });
+
+  // 圆点样式下没有「长度」「间距」可言（大小由粗细决定），两行一并置灰。
+  const sizeEl = document.getElementById("ch-size");
+  const gapEl = document.getElementById("ch-gap");
+  sizeEl.disabled = isDotStyle;
+  gapEl.disabled = isDotStyle;
+  sizeEl.closest(".ch-row").classList.toggle("disabled-row", isDotStyle);
+  gapEl.closest(".ch-row").classList.toggle("disabled-row", isDotStyle);
 
   // 触发方式
   const modeHost = document.getElementById("ch-hotkey-mode");
@@ -2301,10 +2342,10 @@ function renderCrosshair() {
   HOTKEY_MODES.forEach(o => {
     const b = document.createElement("button");
     b.textContent = o.label;
-    b.setAttribute("aria-pressed", o.value === state.hotkeyMode ? "true" : "false");
+    b.setAttribute("aria-pressed", o.value === profile.hotkeyMode ? "true" : "false");
     b.onclick = async () => {
       try {
-        state = await invoke("setHotkeyMode", { mode: o.value });
+        state = await invoke("setHotkeyMode", { mode: o.value, profileIndex: state.activeIndex });
         renderCrosshair();
       } catch (e) { notify(e.message, true, 6000); }
     };
@@ -2330,15 +2371,15 @@ function renderCrosshair() {
   const enableBtn = document.getElementById("ch-enable-key");
   const enableClear = document.getElementById("ch-enable-key-clear");
 
-  showBtn.textContent = state.hotkeyName || "未设置";
-  enableBtn.textContent = state.enableHotkeyName || "未设置";
-  showClear.disabled = !state.hotkey;
-  enableClear.disabled = !state.enableHotkey;
+  showBtn.textContent = profile.hotkeyName || "未设置";
+  enableBtn.textContent = profile.enableHotkeyName || "未设置";
+  showClear.disabled = !profile.hotkey;
+  enableClear.disabled = !profile.enableHotkey;
 
   // 「切换」模式下显示快捷键用不上，置灰——留着可点会让人以为还要配
-  const noShowKey = state.hotkeyMode === "TOGGLE";
+  const noShowKey = profile.hotkeyMode === "toggle";
   showBtn.disabled = noShowKey;
-  showClear.disabled = noShowKey || !state.hotkey;
+  showClear.disabled = noShowKey || !profile.hotkey;
   showBtn.classList.toggle("muted", noShowKey);
 
   renderCrosshairPreview(c);
@@ -2351,14 +2392,20 @@ function renderCrosshairPreview(c) {
   const col = `rgb(${c.color[0]},${c.color[1]},${c.color[2]})`;
 
   // 参数语义和后端 draw() 一致：
-  //   gap = 中心到线条起点；size = 线条总长度（半径是 size/2）
+  //   gap = 间距（中心留空的宽度）；size = 长度（十字/T 的每条臂），圆环模式下为直径
   const t = c.thickness;
   const g = c.gap;
-  const halfLen = c.size / 2;
   const o = c.outline;
   const op = c.opacity / 100;
 
-  const span = (g + c.size + o) * 2 + 6;
+  // 画布半径：十字/T 到 gap/2 + 长度，圆环到半径，圆点到半径；再给描边和余量留位
+  const shapeReach = c.style === "ring" ? c.size / 2
+    : c.style === "dot" ? t / 2
+    : g / 2 + c.size;
+  const ringR = c.size / 2;
+  const reach = shapeReach + o + t + 2;
+  // 和实际渲染不同，预览是正方形居中展示：按最宽的一边取半径
+  const span = reach * 2 + 6;
   const cx = span / 2, cy = span / 2;
 
   const line = (x1, y1, x2, y2, w, color, alpha) =>
@@ -2368,24 +2415,24 @@ function renderCrosshairPreview(c) {
   const drawOne = (color, alpha, pad) => {
     const th = t + pad * 2;
     const startOff = g / 2;
-    const endOff = g / 2 + halfLen + pad;
+    const endOff = g / 2 + c.size + pad;
     let out = "";
-    if (c.style === "CROSS") {
+    if (c.style === "cross") {
       out += line(cx, cy - startOff, cx, cy - endOff, th, color, alpha);
       out += line(cx, cy + startOff, cx, cy + endOff, th, color, alpha);
       out += line(cx - startOff, cy, cx - endOff, cy, th, color, alpha);
       out += line(cx + startOff, cy, cx + endOff, cy, th, color, alpha);
-    } else if (c.style === "T_SHAPE") {
+    } else if (c.style === "tShape") {
       // FPS 的 T 形：去掉上方那一截，只留左右和下方。
       // 上方留白是为了不挡住敌人头部。
       out += line(cx, cy + startOff, cx, cy + endOff, th, color, alpha);
       out += line(cx - startOff, cy, cx - endOff, cy, th, color, alpha);
       out += line(cx + startOff, cy, cx + endOff, cy, th, color, alpha);
-    } else if (c.style === "RING") {
-      out += `<circle cx="${cx}" cy="${cy}" r="${halfLen + pad}" fill="none" `
+    } else if (c.style === "ring") {
+      out += `<circle cx="${cx}" cy="${cy}" r="${ringR + pad}" fill="none" `
            + `stroke="${color}" stroke-width="${th}" opacity="${alpha}"/>`;
     } else {
-      // 圆点：半径取线宽的一半
+      // 圆点：半径取粗细的一半
       out += `<circle cx="${cx}" cy="${cy}" r="${t / 2 + pad}" fill="${color}" opacity="${alpha}"/>`;
     }
     return out;
@@ -2408,22 +2455,6 @@ function renderCrosshairPreview(c) {
 
   host.innerHTML = `<svg width="100%" height="100%" viewBox="0 0 ${span} ${span}"
      preserveAspectRatio="xMidYMid meet">${shape}</svg>`;
-}
-
-// 准星颜色/形状的本地预览，和实际渲染保持同一套参数
-
-function hotkeyLabel(hk) {
-  if (!hk) return "未设置";
-  if (hk.kind === "MOUSE") {
-    return MOUSE_KEY_NAMES[hk.code] || ("鼠标键 " + hk.code);
-  }
-  // 键盘键的名字后端没给，显示扫描码。常见的几个补上中文。
-  const KNOWN = { 0x2A: "左 Shift", 0x36: "右 Shift", 0x1D: "左 Ctrl",
-                  0xE01D: "右 Ctrl", 0x38: "左 Alt", 0xE038: "右 Alt",
-                  0x3B: "F1", 0x3C: "F2", 0x3D: "F3", 0x3E: "F4",
-                  0x3F: "F5", 0x40: "F6", 0x41: "F7", 0x42: "F8",
-                  0x43: "F9", 0x44: "F10", 0x57: "F11", 0x58: "F12" };
-  return KNOWN[hk.code] || ("键 0x" + hk.code.toString(16).toUpperCase());
 }
 
 /* =============== 操作 =============== */
@@ -2477,6 +2508,8 @@ async function clearSide(i, side) {
 
 async function deleteCurrentProfile() {
   if (!state || state.profiles.length <= 1) return;
+  // 防抖窗口里可能还挂着一个带旧 profileIndex 的准星更新请求，删配置前先取消掉
+  clearTimeout(chPushTimer);
   const name = state.profiles[state.activeIndex].program || "全局配置";
   try {
     state = await invoke("deleteProfile", { index: state.activeIndex });
@@ -2652,7 +2685,8 @@ const HOTKEY_SLOTS = {
 Object.entries(HOTKEY_SLOTS).forEach(([slot, cfg]) => {
   document.getElementById(cfg.btn).onclick = () => beginKeyCapture(slot);
   document.getElementById(cfg.clear).onclick = () => {
-    invoke("setCrosshairKey", { [cfg.field]: null })
+    // 快捷键按配置存储：带上编辑中的那份配置下标
+    invoke("setCrosshairKey", { [cfg.field]: null, profileIndex: state.activeIndex })
       .then(s => { state = s; renderCrosshair(); })
       .catch(err => notify(err.message, true, 6000));
   };
@@ -2670,7 +2704,7 @@ function beginKeyCapture(slot) {
   const finish = (hotkey) => {
     cleanup();
     if (hotkey === undefined) return;
-    invoke("setCrosshairKey", { [cfg.field]: hotkey })
+    invoke("setCrosshairKey", { [cfg.field]: hotkey, profileIndex: state.activeIndex })
       .then(s => { state = s; renderCrosshair(); })
       .catch(() => notify("这个按键无法用作快捷键", true, 6000));
   };
@@ -2680,7 +2714,7 @@ function beginKeyCapture(slot) {
     e.stopPropagation();
     if (e.key === "Escape") { finish(undefined); return; }
     invoke("resolveVirtualKey", { vk: e.keyCode })
-      .then(({ scan }) => finish({ kind: "KEYBOARD", code: scan }))
+      .then(({ scan }) => finish({ kind: "keyboard", code: scan }))
       .catch(() => finish(undefined));
   };
 
@@ -2694,7 +2728,7 @@ function beginKeyCapture(slot) {
     const MAP = { 0: 0, 1: 2, 2: 1, 3: 3, 4: 4 };
     const code = MAP[e.button];
     if (code === undefined) return;
-    finish({ kind: "MOUSE", code });
+    finish({ kind: "mouse", code });
   };
 
   // 捕获期间屏蔽浏览器右键菜单，否则录右键时会弹出
@@ -2730,7 +2764,24 @@ setInterval(async () => {
   if (capture) return;
   try {
     const s = await invoke("getState");
-    if (s) { state = s; renderStatus(); }
+    if (s) {
+      // 前台程序切换会让后端自动换生效配置：标签上的生效指示要跟着变。
+      // 启用快捷键也会在后台翻转准星 enabled，面板开关要同步。
+      const activeNow = s.profiles[s.activeIndex];
+      const enabledNow = activeNow ? activeNow.crosshair.enabled : null;
+      const activePrev = state && state.profiles[state.activeIndex];
+      const enabledPrev = activePrev ? activePrev.crosshair.enabled : null;
+      const prevKey = state
+        ? `${state.effectiveIndex}|${state.armedProgram}|${state.focusedProgram}`
+        : "";
+      const nextKey = `${s.effectiveIndex}|${s.armedProgram}|${s.focusedProgram}`;
+      state = s;
+      renderStatus();
+      if (prevKey !== nextKey) renderTabs();
+      if (enabledNow !== enabledPrev && currentView === "crosshair" && !chCapturing) {
+        renderCrosshair();
+      }
+    }
   } catch { /* 核心忙，下一轮再试 */ }
 }, 800);
 

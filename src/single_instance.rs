@@ -14,7 +14,6 @@
 //! 不会留下需要清理的临时文件。
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
 use windows_sys::Win32::System::Memory::{
@@ -34,26 +33,12 @@ extern "system" {
     fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
 }
 
-/// 单实例命名后缀。自动化测试并发跑多个实例时用 `SOCD_INSTANCE_SLOT`
-/// 区分；正常运行时用空后缀，保持与旧版本的互斥量名字一致，
-/// 避免升级后新旧两个版本同时装钩子。
-fn slot() -> &'static str {
-    static SLOT: OnceLock<String> = OnceLock::new();
-    SLOT.get_or_init(|| {
-        std::env::var("SOCD_INSTANCE_SLOT")
-            .ok()
-            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()))
-            .map(|s| format!("_{s}"))
-            .unwrap_or_default()
-    })
-}
-
 fn mutex_name() -> Vec<u16> {
-    wide(&format!("{MUTEX_NAME_BASE}{}", slot()))
+    wide(MUTEX_NAME_BASE)
 }
 
 fn shared_name() -> Vec<u16> {
-    wide(&format!("{SHARED_NAME_BASE}{}", slot()))
+    wide(SHARED_NAME_BASE)
 }
 
 fn wide(s: &str) -> Vec<u16> {

@@ -4,7 +4,7 @@
 //! reads a shared snapshot and pushes actions onto a queue that the UI thread
 //! drains. It never allocates or locks anything contended.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -33,15 +33,6 @@ const MAX_PATH: usize = 260;
 const EXTENDED_TAG: u32 = 0xE100;
 const NUMLOCK_SCAN: u32 = 69;
 
-/// A key event observed by the hook, forwarded to the UI as a debug feed.
-#[derive(Debug, Clone, Copy)]
-pub struct KeyEvent {
-    pub scan: u32,
-    pub down: bool,
-    pub is_repeat: bool,
-    pub swallowed: bool,
-}
-
 pub struct HookState {
     /// Grouped so a profile switch swaps table+keys atomically with respect to
     /// the hook thread. Contention is near zero: the hook only takes it when
@@ -49,15 +40,6 @@ pub struct HookState {
     pub machine: Mutex<Machine>,
     /// Set by the focus watcher; when false the hook passes everything through.
     pub enabled: AtomicBool,
-    /// Bumped whenever `table` is replaced, so the hook knows to resync.
-    pub generation: AtomicU64,
-    /// Debug feed of recent events, drained by the UI.
-    pub events: Mutex<Vec<KeyEvent>>,
-    pub last_event_scan: AtomicU32,
-    pub total_events: AtomicU64,
-    /// Test-only: process injected events too, so an automated test can drive
-    /// the real hook callback without a physical keyboard. Off in normal runs.
-    pub accept_injected: AtomicBool,
 }
 
 impl HookState {
@@ -65,11 +47,6 @@ impl HookState {
         HookState {
             machine: Mutex::new(Machine::default()),
             enabled: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            events: Mutex::new(Vec::new()),
-            last_event_scan: AtomicU32::new(0),
-            total_events: AtomicU64::new(0),
-            accept_injected: AtomicBool::new(false),
         }
     }
 }
@@ -123,9 +100,7 @@ unsafe extern "system" fn hook_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM)
     let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
 
     // Our own injections come back through this hook; let them pass untouched.
-    // (Unless a test asked us to accept them, which is how the hook path gets
-    // exercised without a physical keyboard.)
-    if kb.flags & LLKHF_INJECTED != 0 && !state.accept_injected.load(Ordering::Relaxed) {
+    if kb.flags & LLKHF_INJECTED != 0 {
         return unsafe { CallNextHookEx(std::ptr::null_mut(), n_code, wparam, lparam) };
     }
 
@@ -146,16 +121,13 @@ unsafe extern "system" fn hook_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM)
     }
 
     // If the UI thread is mid-swap we skip this event rather than block input.
-    let (outcome, is_repeat) = match state.machine.try_lock() {
+    let outcome = match state.machine.try_lock() {
         Ok(mut m) => {
             let repeat = m.keys.is_down(scan) && is_down;
             let Machine { table, keys } = &mut *m;
             // 注入计数由 handle 内部维护（见 KeyState::acquire/release），
             // 钩子关闭时靠它补发 up。
-            let out = socd::handle_with(
-                table, keys, scan, is_down, repeat, is_modifier_scan(scan),
-            );
-            (out, repeat)
+            socd::handle_with(table, keys, scan, is_down, repeat, is_modifier_scan(scan))
         }
         Err(TryLockError::WouldBlock) => {
             return unsafe { CallNextHookEx(std::ptr::null_mut(), n_code, wparam, lparam) };
@@ -164,10 +136,7 @@ unsafe extern "system" fn hook_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM)
             let mut m = p.into_inner();
             let repeat = m.keys.is_down(scan) && is_down;
             let Machine { table, keys } = &mut *m;
-            let out = socd::handle_with(
-                table, keys, scan, is_down, repeat, is_modifier_scan(scan),
-            );
-            (out, repeat)
+            socd::handle_with(table, keys, scan, is_down, repeat, is_modifier_scan(scan))
         }
     };
 
@@ -181,20 +150,6 @@ unsafe extern "system" fn hook_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM)
 
     let swallowed = outcome.pass == Pass::Swallow;
 
-    // Debug feed. Bounded so a stalled UI can never grow memory without limit.
-    if let Ok(mut ev) = state.events.try_lock() {
-        if ev.len() < 256 {
-            ev.push(KeyEvent {
-                scan,
-                down: is_down,
-                is_repeat,
-                swallowed,
-            });
-        }
-    }
-    state.last_event_scan.store(scan, Ordering::Relaxed);
-    state.total_events.fetch_add(1, Ordering::Relaxed);
-
     if swallowed {
         1
     } else {
@@ -205,12 +160,14 @@ unsafe extern "system" fn hook_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM)
 /// 这些扫描码对应系统的修饰键。键盘钩子必须知道它们，因为 Windows 对
 /// 裸修饰键（尤其 Alt）有额外的系统行为，放行就会触发。
 pub fn is_modifier_scan(scan: ScanCode) -> bool {
+    // 扩展键的标记是 EXTENDED_TAG（0xE100）：右 Ctrl 0xE11D、右 Alt 0xE138、
+    // 左/右 Win 0xE15B / 0xE15C。别写成 0xE01D / 0xE038，那样永远匹配不上。
     matches!(
         scan,
         0x2A | 0x36        // 左/右 Shift
-        | 0x1D | 0xE01D    // 左/右 Ctrl
-        | 0x38 | 0xE038    // 左/右 Alt
-        | 0xE05B | 0xE05C  // 左/右 Win
+        | 0x1D | 0xE11D    // 左/右 Ctrl
+        | 0x38 | 0xE138    // 左/右 Alt
+        | 0xE15B | 0xE15C  // 左/右 Win
     )
 }
 
@@ -257,12 +214,54 @@ pub fn inject_scancode(scan: u32, key_up: bool) {
     }
 }
 
+/// 标准 108 键布局的虚拟键白名单：104 键 ANSI 布局 + 4 个媒体键
+/// （音量减 / 音量加 / 静音 / 播放暂停，108 键键盘多出来的就是这一排）。
+///
+/// 不在表里的键一律拒绝绑定：F13–F24、浏览器键、其他多媒体键、
+/// 日韩输入法专用键等都不属于 108 键键盘。
+const SUPPORTED_VKS: &[u32] = &[
+    // ---- 主键区 ----
+    // 字母 A-Z
+    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D,
+    0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A,
+    // 数字 0-9
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    // 符号：` - = [ ] \ ; ' , . /
+    0xC0, 0xBD, 0xBB, 0xDB, 0xDD, 0xDC, 0xBA, 0xDE, 0xBC, 0xBE, 0xBF,
+    // 控制键：Esc Backspace Tab Enter CapsLock Space
+    0x1B, 0x08, 0x09, 0x0D, 0x14, 0x20,
+    // 修饰键与 Win/Menu。
+    // 浏览器按下 Shift/Ctrl/Alt 时 keyCode 给的是通用码 0x10/0x11/0x12，
+    // 不区分左右（0xA0–0xA5 是 IE 时代的左右区分码，现代浏览器不会发出，已删）。
+    0x10, 0x11, 0x12, 0x5B, 0x5C, 0x5D,
+    // ---- 功能键 F1-F12 ----
+    0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
+    // ---- 编辑/导航区 ----
+    // PrintScreen ScrollLock Pause
+    0x2C, 0x91, 0x13,
+    // Insert Delete Home End PageUp PageDown
+    0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22,
+    // 方向键
+    0x25, 0x26, 0x27, 0x28,
+    // ---- 小键盘 ----
+    // NumLock / * - + . 和 0-9（小键盘 Enter 与主 Enter 共用 VK 0x0D）
+    0x90, 0x6F, 0x6A, 0x6B, 0x6D, 0x6E,
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    // ---- 108 键多出来的 4 个媒体键 ----
+    0xAD, 0xAE, 0xAF, 0xB3,
+];
+
 /// Converts a browser virtual-key code (`KeyboardEvent.keyCode`) into the
 /// scan code this program uses everywhere else.
 ///
 /// The page cannot know scan codes, and `MapVirtualKey` alone cannot tell an
 /// arrow key from the numpad clone, so extended keys are handled explicitly.
 pub fn vk_to_scan(vk: u32) -> Option<u32> {
+    // 只支持标准 108 键布局里的键，其余一律拒绝
+    if !SUPPORTED_VKS.contains(&vk) {
+        return None;
+    }
+
     // 这些键的物理扫描码是固定的扩展码，`MapVirtualKeyW` 给不出来：
     // 媒体键返回的是"同名的普通键"扫描码（音量静音→0x20 即 D 键），
     // 菜单键/PrintScreen 返回不带扩展标记的错误值，Pause 直接返回 0。
@@ -274,30 +273,18 @@ pub fn vk_to_scan(vk: u32) -> Option<u32> {
         (0xAD, 0xE020), // 音量静音
         (0xAE, 0xE02E), // 音量减
         (0xAF, 0xE030), // 音量加
-        (0xB0, 0xE019), // 下一首
-        (0xB1, 0xE010), // 上一首
-        (0xB2, 0xE024), // 停止
         (0xB3, 0xE022), // 播放/暂停
-        (0xA6, 0xE16A), // 浏览器后退
-        (0xA7, 0xE169), // 浏览器前进
-        (0xA8, 0xE168), // 浏览器刷新
-        (0xA9, 0xE167), // 浏览器停止
-        (0xAA, 0xE165), // 浏览器搜索
-        (0xAB, 0xE166), // 浏览器收藏
-        (0xAC, 0xE132), // 浏览器主页
-        (0xB4, 0xE06B), // 邮件
-        (0xB5, 0xE06C), // 媒体选择
-        (0xB6, 0xE06D), // 应用 1
-        (0xB7, 0xE06E), // 应用 2
     ];
     if let Some(&(_, scan)) = FIXED.iter().find(|(v, _)| *v == vk) {
         return Some(scan);
     }
 
     // 其余扩展键：MapVirtualKeyW 返回的扫描码本身正确，只差扩展标记。
+    // 注意 ScrollLock(0x91) 不在此列：它的扫描码是普通的 0x46，
+    // 带上扩展标记会变成 Break。
     let extended = matches!(
         vk,
-        0x21..=0x28 | 0x2D..=0x2E | 0x90 | 0x91 | 0x6F | 0xA3 | 0xA5 | 0x5B | 0x5C
+        0x21..=0x28 | 0x2D..=0x2E | 0x90 | 0x6F | 0x5B | 0x5C
     );
 
     let scan = unsafe {
@@ -313,10 +300,10 @@ const MAPVK_VK_TO_VSC: u32 = 0;
 
 /// Reads the timestamp field out of a `KBDLLHOOKSTRUCT`; kept for parity with
 /// the debug view's ordering needs.
+///
+/// 显示名直接用 Windows 返回的英文键名；只有媒体键等系统命名不可靠的
+/// 键按扫描码给出英文名（GetKeyNameTextW 会把音量静音显示成 "D"）。
 pub fn key_name(scan: u32) -> String {
-    // 媒体键、菜单键这类，GetKeyNameTextW 给不出可用的名字：
-    // 音量静音会显示成 "D"（扩展 0x20 和普通 D 同码），播放显示成 "G"。
-    // 这些键直接按扫描码给中文名，不走系统查询。
     if let Some(name) = media_key_name(scan) {
         return name.to_string();
     }
@@ -329,95 +316,35 @@ pub fn key_name(scan: u32) -> String {
     if len <= 0 {
         return format!("0x{scan:X}");
     }
-    let raw = String::from_utf16_lossy(&buf[..len as usize]);
-    localize_key_name(&raw)
+    String::from_utf16_lossy(&buf[..len as usize])
 }
 
-/// 系统命名不可靠的键，按扫描码直接给名字。
+/// 系统命名不可靠的键，按扫描码直接给英文名。
+/// 这些键 GetKeyNameTextW 会返回错误的名字（如音量静音显示成 "D"）。
 fn media_key_name(scan: u32) -> Option<&'static str> {
     Some(match scan {
-        0xE020 => "音量静音",
-        0xE02E => "音量减",
-        0xE030 => "音量加",
-        0xE019 => "下一首",
-        0xE010 => "上一首",
-        0xE024 => "停止",
-        0xE022 => "播放/暂停",
-        0xE16A => "浏览器后退",
-        0xE169 => "浏览器前进",
-        0xE168 => "浏览器刷新",
-        0xE167 => "浏览器停止",
-        0xE165 => "浏览器搜索",
-        0xE166 => "浏览器收藏",
-        0xE132 => "浏览器主页",
-        0xE06B => "邮件",
-        0xE06C => "媒体选择",
-        0xE06D => "应用键 1",
-        0xE06E => "应用键 2",
-        0xE15D => "菜单键",
+        0xE020 => "Volume Mute",
+        0xE02E => "Volume Down",
+        0xE030 => "Volume Up",
+        0xE022 => "Play/Pause",
+        0xE15D => "Menu",
         0xE137 => "PrintScreen",
         _ => return None,
     })
 }
 
-/// Windows hands back English key names for the non-printing keys. Letter and
-/// digit keys already read fine, so only the names in this table are swapped.
-fn localize_key_name(raw: &str) -> String {
-    match raw {
-        "Space" => "空格".into(),
-        "Enter" => "回车".into(),
-        "Esc" => "Esc".into(),
-        "Escape" => "Esc".into(),
-        "Tab" => "Tab".into(),
-        "Backspace" => "退格".into(),
-        "Caps Lock" => "大写锁定".into(),
-        "Num Lock" => "数字锁定".into(),
-        "Scroll Lock" => "滚动锁定".into(),
-        "Print Screen" => "截屏".into(),
-        "Pause" => "暂停".into(),
-        "Insert" => "插入".into(),
-        "Delete" => "删除".into(),
-        "Home" => "Home".into(),
-        "End" => "End".into(),
-        "Page Up" => "上翻页".into(),
-        "Page Down" => "下翻页".into(),
-        "Left" => "←".into(),
-        "Right" => "→".into(),
-        "Up" => "↑".into(),
-        "Down" => "↓".into(),
-        "Left Shift" => "左 Shift".into(),
-        "Right Shift" => "右 Shift".into(),
-        "Left Ctrl" => "左 Ctrl".into(),
-        "Right Ctrl" => "右 Ctrl".into(),
-        "Left Alt" => "左 Alt".into(),
-        "Right Alt" => "右 Alt".into(),
-        "Ctrl" => "Ctrl".into(),
-        "Shift" => "Shift".into(),
-        "Alt" => "Alt".into(),
-        "Win" => "Win".into(),
-        "Applications" => "菜单键".into(),
-        other => other.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{key_name, localize_key_name, vk_to_scan};
+    use super::{key_name, vk_to_scan};
 
     #[test]
-    fn letters_and_digits_pass_through() {
-        assert_eq!(localize_key_name("W"), "W");
-        assert_eq!(localize_key_name("F5"), "F5");
-        assert_eq!(localize_key_name("1"), "1");
-    }
-
-    #[test]
-    fn named_keys_are_translated() {
-        assert_eq!(localize_key_name("Space"), "空格");
-        assert_eq!(localize_key_name("Enter"), "回车");
-        assert_eq!(localize_key_name("Left"), "←");
-        assert_eq!(localize_key_name("Up"), "↑");
-        assert_eq!(localize_key_name("Page Down"), "下翻页");
+    fn named_keys_use_system_names() {
+        // 普通键直接显示 Windows 返回的英文名
+        assert_eq!(key_name(0x1E), "A");
+        assert_eq!(key_name(0x3B), "F1");
+        assert_eq!(key_name(0x39), "Space");
+        assert_eq!(key_name(0xE14B), "Left");
+        assert_eq!(key_name(0xE151), "Page Down");
     }
 
     /// 媒体键、菜单键、PrintScreen 的物理扫描码是固定的扩展码。
@@ -435,11 +362,68 @@ mod tests {
     }
 
     #[test]
+    fn scroll_lock_is_not_extended() {
+        // ScrollLock 的扫描码是普通 0x46；带扩展标记会变成 Break(0xE146)
+        assert_eq!(vk_to_scan(0x91), Some(0x46));
+        assert_eq!(vk_to_scan(0x90), Some(0xE145), "NumLock 才是扩展键");
+    }
+
+    #[test]
+    fn non_108_keys_are_rejected() {
+        // F13–F24、Sleep、浏览器键、其他多媒体键、日韩输入法键都不在 108 键布局里
+        for vk in [
+            0x7C, 0x7D, 0x85, 0x87, // F13–F24
+            0x5F, // Sleep
+            0xA6, 0xA7, 0xAC, // 浏览器后退/前进/主页
+            0xB0, 0xB1, 0xB2, // 下一首/上一首/停止
+            0xB4, 0xB5, 0xB6, 0xB7, // 邮件/媒体选择/应用键
+            0x2F, 0xC1, 0xE9, 0xF1, 0xFB, // Help/ABNT/日韩输入法
+            0x01, 0x09 + 0xF0, // 保留码
+        ] {
+            assert_eq!(vk_to_scan(vk), None, "0x{vk:X} 不属于 108 键，应拒绝");
+        }
+    }
+
+    #[test]
+    fn supported_vk_set_matches_108_key_layout() {
+        // 108 个物理键对应 104 个浏览器 keyCode：
+        //   小键盘 Enter 与主 Enter 共用 0x0D（-1）
+        //   Shift/Ctrl/Alt 左右各 2 键共用 0x10/0x11/0x12（-3）
+        use super::SUPPORTED_VKS;
+        assert_eq!(SUPPORTED_VKS.len(), 104);
+        // 每个都真的能解析出扫描码
+        for &vk in SUPPORTED_VKS {
+            assert!(vk_to_scan(vk).is_some(), "白名单里的 0x{vk:X} 解析失败");
+        }
+        // IE 时代的左右区分码浏览器不会发出，已删
+        for vk in [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+            assert_eq!(vk_to_scan(vk), None, "0x{vk:X} 不应再支持");
+        }
+    }
+
+    #[test]
+    fn modifier_scan_tag_matches_extended_convention() {
+        use super::is_modifier_scan;
+        // 左右 Shift/Ctrl/Alt 的两种扫描码都要认，扩展键带 0xE100 标记
+        for scan in [
+            0x2A, 0x36, 0x1D, 0xE11D, 0x38, 0xE138, 0xE15B, 0xE15C,
+        ] {
+            assert!(is_modifier_scan(scan), "0x{scan:X} 应算修饰键");
+        }
+        // 旧的错误标记不能命中（它们不是任何真实扫描码）
+        for scan in [0xE01D, 0xE038, 0xE05B, 0xE05C] {
+            assert!(!is_modifier_scan(scan), "0x{scan:X} 不是真实扫描码");
+        }
+        assert!(!is_modifier_scan(0x1E), "A 不是修饰键");
+        assert!(!is_modifier_scan(0x39), "空格不是修饰键");
+    }
+
+    #[test]
     fn media_key_names_ignore_system_lookup() {
         // GetKeyNameTextW 对扩展 0x20 会返回 "D"，必须按扫描码覆盖
-        assert_eq!(key_name(0xE020), "音量静音");
-        assert_eq!(key_name(0xE022), "播放/暂停");
-        assert_eq!(key_name(0xE15D), "菜单键");
+        assert_eq!(key_name(0xE020), "Volume Mute");
+        assert_eq!(key_name(0xE022), "Play/Pause");
+        assert_eq!(key_name(0xE15D), "Menu");
         assert_eq!(key_name(0xE137), "PrintScreen");
     }
 
@@ -451,10 +435,6 @@ mod tests {
         assert_eq!(vk_to_scan(0x25), Some(0xE14B), "方向键带扩展标记");
     }
 
-    #[test]
-    fn unknown_names_survive_unchanged() {
-        assert_eq!(localize_key_name("Some Vendor Key"), "Some Vendor Key");
-    }
 }
 
 /// Returns the basename of the executable owning the foreground window, or
